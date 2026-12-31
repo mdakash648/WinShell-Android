@@ -94,6 +94,27 @@ final class Setup {
         return working;
     }
 
+    private boolean lastFilesAccess;
+
+    void onResume() {
+        boolean now = Older.mayUseFiles(activity);
+        if (!working && page == Page.GET && now != lastFilesAccess) show(Page.GET);
+    }
+
+    private void openAllFilesSettings() {
+        if (Older.askForFiles(activity)) return;
+        try {
+            activity.startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:" + activity.getPackageName())));
+        } catch (ActivityNotFoundException e) {
+            try {
+                activity.startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+            } catch (ActivityNotFoundException ignored) {
+                toast(R.string.storage_about);
+            }
+        }
+    }
+
     View view() {
         scroll = new ScrollView(activity);
         scroll.setFillViewport(true);
@@ -255,8 +276,24 @@ final class Setup {
                     toast(R.string.link_copied);
                 }), button(R.string.get_own_button, v -> pick()));
         Button change = button(R.string.get_change, v -> show(Page.LANGUAGE));
-        if (kernel.importTar().isFile()) row(col, button(R.string.get_tar, v -> importTar()), change);
-        else row(col, change);
+        lastFilesAccess = Older.mayUseFiles(activity);
+        File tar = kernel.importTar();
+        if (tar.isFile()) {
+            option(string(R.string.get_tar), tar.getAbsolutePath(),
+                    mainButton(R.string.get_tar, v -> importTar()));
+            row(col, change);
+        } else if (!lastFilesAccess) {
+            option("Import backup (rootfs.tar)",
+                    "Allow All files access so the app can find /PocketNT-Backup/rootfs.tar automatically.",
+                    mainButton(R.string.storage_allow, v -> openAllFilesSettings()));
+            row(col, change);
+            if (!prefs.getBoolean("asked_files_access", false)) {
+                prefs.edit().putBoolean("asked_files_access", true).apply();
+                main.post(this::openAllFilesSettings);
+            }
+        } else {
+            row(col, change);
+        }
     }
 
     // The three lines of the page at work, and what is behind them.
