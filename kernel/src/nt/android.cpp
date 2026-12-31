@@ -30,11 +30,11 @@ NTSTATUS android_ioctl(u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u64 &
     if (code == 0x222004) {
         if (!out || out_len < sizeof(AndroidHardwareOut)) return st::BUFFER_TOO_SMALL;
         AndroidHardwareOut hw{};
-        hw.seq = display().hw_seq.load(std::memory_order_acquire);
-        hw.flags = display().hw_flags.load(std::memory_order_relaxed);
-        hw.volume = display().hw_volume.load(std::memory_order_relaxed);
-        hw.brightness = display().hw_brightness.load(std::memory_order_relaxed);
-        std::memcpy(hw.ssid, display().hw_ssid, sizeof(hw.ssid));
+        hw.seq = win32k::display().hw_seq.load(std::memory_order_acquire);
+        hw.flags = win32k::display().hw_flags.load(std::memory_order_relaxed);
+        hw.volume = win32k::display().hw_volume.load(std::memory_order_relaxed);
+        hw.brightness = win32k::display().hw_brightness.load(std::memory_order_relaxed);
+        std::memcpy(hw.ssid, win32k::display().hw_ssid, sizeof(hw.ssid));
         hw.ssid[sizeof(hw.ssid) - 1] = 0;
         std::memcpy(gp<void>(out), &hw, sizeof(hw));
         info = sizeof(hw);
