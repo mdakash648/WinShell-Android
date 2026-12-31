@@ -55,9 +55,13 @@ final class Kernel {
         return new File(ctx.getFilesDir(), "rootfs.importing");
     }
 
-    /** A root made on a computer, pushed here with adb. */
+    /** A root made on a computer (pushed with adb) or backed up to /sdcard/PocketNT-Backup/rootfs.tar. */
     File importTar() {
-        return new File(ctx.getExternalFilesDir(null), "rootfs.tar");
+        File primary = new File(ctx.getExternalFilesDir(null), "rootfs.tar");
+        if (primary.isFile()) return primary;
+        File backup = new File(android.os.Environment.getExternalStorageDirectory(), "PocketNT-Backup/rootfs.tar");
+        if (backup.isFile() && backup.canRead()) return backup;
+        return primary;
     }
 
     private File oldRoot() {
