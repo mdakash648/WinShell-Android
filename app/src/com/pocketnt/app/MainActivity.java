@@ -167,6 +167,7 @@ public final class MainActivity extends PanelActivity {
         super.onResume();
         if (seen) Updates.look(this);
         Star.back(this, this::matchStar);
+        if (setup != null) setup.onResume();
         if (!askedForStorage) return;
         askedForStorage = false;
         if (Older.mayUseFiles(this) && panel != null && session.running() && !session.kernel.hasDriveD())
