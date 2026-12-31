@@ -51,7 +51,10 @@ jobs:
             echo "POCKETNT_KS_PASS=pocketnt1234" >> "$GITHUB_ENV"
           fi
       - name: Build signed APK (kernel + shell + driver + app)
-        run: ./scripts/build_apk.sh
+        run: |
+          sed -i 's/\r$//' scripts/*.sh scripts/*.py
+          chmod +x scripts/*.sh scripts/*.py
+          ./scripts/build_apk.sh
       - uses: actions/upload-artifact@v4
         with:
           name: PocketNT-custom-signed-apk
