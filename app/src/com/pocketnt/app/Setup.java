@@ -577,7 +577,7 @@ final class Setup {
             if (code != 0) throw new IOException("tar: " + out);
             kernel.replaceRoot(tmp);
             prefs.edit().putString("windows version", "from rootfs.tar").apply();
-            if (!tar.delete()) tar.deleteOnExit();
+            if (!tar.getPath().contains("PocketNT-Backup") && !tar.delete()) tar.deleteOnExit();
         });
     }
 
