@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 524" width="400" height="524" fill="#33302b" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif"><title>Direct3D on the phone: the program, Microsoft’s d3d11.dll, our display driver, shared memory, our Vulkan process, the GPU</title><defs><linearGradient id="coral"><stop stop-color="#ff9a76"/><stop offset="1" stop-color="#ffb3a7"/></linearGradient><linearGradient id="sun"><stop stop-color="#ffd23f"/><stop offset="1" stop-color="#ffe48a"/></linearGradient><linearGradient id="sky"><stop stop-color="#5cc8ff"/><stop offset="1" stop-color="#8fe3ff"/></linearGradient><linearGradient id="lime"><stop stop-color="#a5e65a"/><stop offset="1" stop-color="#cdf28a"/></linearGradient><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z"/></marker></defs>
+<rect width="400" height="524" rx="16" fill="#fff9ec"/>
+<rect x="16" y="16" width="368" height="62" rx="12" fill="url(#coral)"/>
+<text x="200" y="43.45" font-size="17" font-weight="700" text-anchor="middle">Program</text>
+<text x="200" y="63.45" font-size="14.5" font-weight="400" text-anchor="middle">draws a triangle</text>
+<path d="M200 82L200 98" stroke="#33302b" stroke-width="2.2" marker-end="url(#a)"/>
+<rect x="16" y="102" width="368" height="62" rx="12" fill="url(#sun)"/>
+<text x="200" y="129.45" font-size="17" font-weight="700" text-anchor="middle">d3d11.dll</text>
+<text x="200" y="149.45" font-size="14.5" font-weight="400" text-anchor="middle">Microsoft’s runtime</text>
+<path d="M200 168L200 184" stroke="#33302b" stroke-width="2.2" marker-end="url(#a)"/>
+<rect x="16" y="188" width="368" height="62" rx="12" fill="url(#lime)"/>
+<text x="200" y="215.45" font-size="17" font-weight="700" text-anchor="middle">pntd3d.dll</text>
+<text x="200" y="235.45" font-size="14.5" font-weight="400" text-anchor="middle">our display driver writes commands</text>
+<path d="M200 254L200 270" stroke="#33302b" stroke-width="2.2" marker-end="url(#a)"/>
+<rect x="16" y="274" width="368" height="62" rx="12" fill="#fff"/>
+<text x="200" y="301.45" font-size="17" font-weight="700" text-anchor="middle">A ring and Vulkan memory</text>
+<text x="200" y="321.45" font-size="14.5" font-weight="400" text-anchor="middle">mapped in both, so nothing is copied</text>
+<path d="M200 340L200 356" stroke="#33302b" stroke-width="2.2" marker-end="url(#a)"/>
+<rect x="16" y="360" width="368" height="62" rx="12" fill="url(#lime)"/>
+<text x="200" y="387.45" font-size="17" font-weight="700" text-anchor="middle">pntgpu</text>
+<text x="200" y="407.45" font-size="14.5" font-weight="400" text-anchor="middle">our Android process speaks Vulkan</text>
+<path d="M200 426L200 442" stroke="#33302b" stroke-width="2.2" marker-end="url(#a)"/>
+<rect x="16" y="446" width="368" height="62" rx="12" fill="url(#sky)"/>
+<text x="200" y="473.45" font-size="17" font-weight="700" text-anchor="middle">GPU</text>
+<text x="200" y="493.45" font-size="14.5" font-weight="400" text-anchor="middle">the phone’s Vulkan driver</text>
+</svg>

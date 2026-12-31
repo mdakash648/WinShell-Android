@@ -1,0 +1,7 @@
+a second is a second
+system time agrees, interrupt time agrees, ticks agree
+precise and coarse: near, near
+went back 0 times
+a sleep without end lasts, and is woken by a call
+a zero sleep runs a call only when alertable
+[exit 0]

@@ -1,0 +1,6 @@
+.screen { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; border: 0; border-radius: 12px; }
+.choice { display: grid; grid-template-columns: repeat(2, minmax(0, 320px)); gap: 12px; margin-top: 16px; }
+.choice button { display: flex; flex-direction: column; justify-content: flex-start; padding: 8px; text-align: left; font: inherit; font-size: 15px; line-height: 1.35; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 10px; cursor: pointer; }
+.choice button:hover { border-color: var(--ifm-color-primary); }
+.choice button[aria-pressed='true'] { background: var(--tint); border-color: var(--ifm-color-primary); font-weight: 650; }
+.choice img { display: block; width: 100%; height: auto; border-radius: 6px; margin-bottom: 8px; }

@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 452" width="800" height="452" fill="#33302b" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif"><title>PocketNT from top to bottom: programs, Windows’ DLLs, system calls, PocketNT, and below it Android, Linux (beta) or macOS (beta)</title><defs><linearGradient id="coral"><stop stop-color="#ff9a76"/><stop offset="1" stop-color="#ffb3a7"/></linearGradient><linearGradient id="sun"><stop stop-color="#ffd23f"/><stop offset="1" stop-color="#ffe48a"/></linearGradient><linearGradient id="sky"><stop stop-color="#5cc8ff"/><stop offset="1" stop-color="#8fe3ff"/></linearGradient><linearGradient id="lime"><stop stop-color="#a5e65a"/><stop offset="1" stop-color="#cdf28a"/></linearGradient><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z"/></marker></defs>
+<rect width="800" height="452" rx="16" fill="#fff9ec"/>
+<rect x="16" y="16" width="768" height="62" rx="16" fill="url(#coral)"/>
+<text x="30" y="46" font-size="18" font-weight="700" text-anchor="start">Programs</text>
+<text x="30" y="66" font-size="14.5" font-weight="400" text-anchor="start">unmodified</text>
+<rect x="174" y="28" width="93" height="38" rx="9" fill="#fffdf7"/>
+<text x="220.5" y="52" font-size="15" font-weight="600" text-anchor="middle">Explorer</text>
+<rect x="275" y="28" width="93" height="38" rx="9" fill="#fffdf7"/>
+<text x="321.5" y="52" font-size="15" font-weight="600" text-anchor="middle">PowerShell</text>
+<rect x="376" y="28" width="93" height="38" rx="9" fill="#fffdf7"/>
+<text x="422.5" y="52" font-size="15" font-weight="600" text-anchor="middle">Firefox</text>
+<rect x="477" y="28" width="93" height="38" rx="9" fill="#fffdf7"/>
+<text x="523.5" y="52" font-size="15" font-weight="600" text-anchor="middle">LibreOffice</text>
+<rect x="578" y="28" width="93" height="38" rx="9" fill="#fffdf7"/>
+<text x="624.5" y="52" font-size="15" font-weight="600" text-anchor="middle">.NET</text>
+<rect x="679" y="28" width="93" height="38" rx="9" fill="#fffdf7"/>
+<text x="725.5" y="52" font-size="15" font-weight="600" text-anchor="middle">your own</text>
+<rect x="16" y="88" width="768" height="62" rx="16" fill="url(#sun)"/>
+<text x="30" y="118" font-size="18" font-weight="700" text-anchor="start">Windows’ DLLs</text>
+<text x="30" y="138" font-size="14.5" font-weight="400" text-anchor="start">Microsoft’s</text>
+<rect x="174" y="100" width="93" height="38" rx="9" fill="#fffdf7"/>
+<text x="220.5" y="124" font-size="15" font-weight="600" text-anchor="middle">ntdll</text>
+<rect x="275" y="100" width="93" height="38" rx="9" fill="#fffdf7"/>
+<text x="321.5" y="124" font-size="15" font-weight="600" text-anchor="middle">kernel32</text>
+<rect x="376" y="100" width="93" height="38" rx="9" fill="#fffdf7"/>
+<text x="422.5" y="124" font-size="15" font-weight="600" text-anchor="middle">user32</text>
+<rect x="477" y="100" width="93" height="38" rx="9" fill="#fffdf7"/>
+<text x="523.5" y="124" font-size="15" font-weight="600" text-anchor="middle">d3d11</text>
+<rect x="578" y="100" width="93" height="38" rx="9" fill="#fffdf7"/>
+<text x="624.5" y="124" font-size="15" font-weight="600" text-anchor="middle">shell32</text>
+<rect x="679" y="100" width="93" height="38" rx="9" fill="#fffdf7"/>
+<text x="725.5" y="124" font-size="15" font-weight="600" text-anchor="middle">…</text>
+<path d="M250 154L250 182" stroke="#33302b" stroke-width="2.2" marker-end="url(#a)" marker-start="url(#a)"/>
+<path d="M550 154L550 182" stroke="#33302b" stroke-width="2.2" marker-end="url(#a)" marker-start="url(#a)"/>
+<text x="400" y="173" font-size="15" font-weight="600" text-anchor="middle">system calls, caught with seccomp</text>
+<rect x="16" y="186" width="768" height="108" rx="16" fill="url(#sky)"/>
+<text x="30" y="239" font-size="18" font-weight="700" text-anchor="start">PocketNT</text>
+<text x="30" y="259" font-size="14.5" font-weight="400" text-anchor="start">our kernel</text>
+<rect x="174" y="198" width="93" height="38" rx="9" fill="#fffdf7"/>
+<text x="220.5" y="222" font-size="15" font-weight="600" text-anchor="middle">Memory</text>
+<rect x="275" y="198" width="93" height="38" rx="9" fill="#fffdf7"/>
+<text x="321.5" y="222" font-size="15" font-weight="600" text-anchor="middle">Processes</text>
+<rect x="376" y="198" width="93" height="38" rx="9" fill="#fffdf7"/>
+<text x="422.5" y="222" font-size="15" font-weight="600" text-anchor="middle">Files</text>
+<rect x="477" y="198" width="93" height="38" rx="9" fill="#fffdf7"/>
+<text x="523.5" y="222" font-size="15" font-weight="600" text-anchor="middle">Messages</text>
+<rect x="578" y="198" width="93" height="38" rx="9" fill="#fffdf7"/>
+<text x="624.5" y="222" font-size="15" font-weight="600" text-anchor="middle">Network</text>
+<rect x="679" y="198" width="93" height="38" rx="9" fill="#fffdf7"/>
+<text x="725.5" y="222" font-size="15" font-weight="600" text-anchor="middle">Registry</text>
+<rect x="174" y="244" width="93" height="38" rx="9" fill="#fffdf7"/>
+<text x="220.5" y="268" font-size="15" font-weight="600" text-anchor="middle">Windows</text>
+<rect x="275" y="244" width="93" height="38" rx="9" fill="#fffdf7"/>
+<text x="321.5" y="268" font-size="15" font-weight="600" text-anchor="middle">GDI</text>
+<rect x="376" y="244" width="93" height="38" rx="9" fill="#fffdf7"/>
+<text x="422.5" y="268" font-size="15" font-weight="600" text-anchor="middle">Direct3D</text>
+<rect x="477" y="244" width="93" height="38" rx="9" fill="#fffdf7"/>
+<text x="523.5" y="268" font-size="15" font-weight="600" text-anchor="middle">Sound</text>
+<rect x="578" y="244" width="93" height="38" rx="9" fill="#fffdf7"/>
+<text x="624.5" y="268" font-size="15" font-weight="600" text-anchor="middle">Shell</text>
+<rect x="679" y="244" width="93" height="38" rx="9" fill="#fffdf7"/>
+<text x="725.5" y="268" font-size="15" font-weight="600" text-anchor="middle">Security</text>
+<path d="M250 298L250 326" stroke="#33302b" stroke-width="2.2" marker-end="url(#a)" marker-start="url(#a)"/>
+<path d="M550 298L550 326" stroke="#33302b" stroke-width="2.2" marker-end="url(#a)" marker-start="url(#a)"/>
+<text x="400" y="317" font-size="15" font-weight="600" text-anchor="middle">ordinary processes, without root</text>
+<rect x="16" y="330" width="249.333" height="106" rx="16" fill="url(#lime)"/>
+<text x="30" y="358" font-size="18" font-weight="700" text-anchor="start">Android</text>
+<text x="30" y="378" font-size="14.5" font-weight="400" text-anchor="start">phones and tablets, ARM64</text>
+<rect x="26" y="390" width="72.4444" height="36" rx="9" fill="#fffdf7"/>
+<text x="62.2222" y="413" font-size="13.5" font-weight="600" text-anchor="middle">Linux</text>
+<rect x="104.444" y="390" width="72.4444" height="36" rx="9" fill="#fffdf7"/>
+<text x="140.667" y="413" font-size="13.5" font-weight="600" text-anchor="middle">Vulkan</text>
+<rect x="182.889" y="390" width="72.4444" height="36" rx="9" fill="#fffdf7"/>
+<text x="219.111" y="413" font-size="13.5" font-weight="600" text-anchor="middle">AAudio</text>
+<rect x="275.333" y="330" width="249.333" height="106" rx="16" fill="url(#lime)"/>
+<text x="289.333" y="358" font-size="18" font-weight="700" text-anchor="start">Linux</text>
+<rect x="355.333" y="342" width="48" height="22" rx="11" fill="url(#sun)"/>
+<text x="379.333" y="358" font-size="13.5" font-weight="700" text-anchor="middle">Beta</text>
+<text x="289.333" y="378" font-size="14.5" font-weight="400" text-anchor="start">computers, ARM64 and x64</text>
+<rect x="285.333" y="390" width="72.4444" height="36" rx="9" fill="#fffdf7"/>
+<text x="321.556" y="413" font-size="13.5" font-weight="600" text-anchor="middle">Linux</text>
+<rect x="363.778" y="390" width="72.4444" height="36" rx="9" fill="#fffdf7"/>
+<text x="400" y="413" font-size="13.5" font-weight="600" text-anchor="middle">Vulkan</text>
+<rect x="442.222" y="390" width="72.4444" height="36" rx="9" fill="#fffdf7"/>
+<text x="478.444" y="413" font-size="13.5" font-weight="600" text-anchor="middle">PipeWire</text>
+<rect x="534.667" y="330" width="249.333" height="106" rx="16" fill="url(#lime)"/>
+<text x="548.667" y="358" font-size="18" font-weight="700" text-anchor="start">macOS</text>
+<rect x="614.667" y="342" width="48" height="22" rx="11" fill="url(#sun)"/>
+<text x="638.667" y="358" font-size="13.5" font-weight="700" text-anchor="middle">Beta</text>
+<text x="548.667" y="378" font-size="14.5" font-weight="400" text-anchor="start">Macs with an Apple chip</text>
+<rect x="544.667" y="390" width="72.4444" height="36" rx="9" fill="#fffdf7"/>
+<text x="580.889" y="413" font-size="13.5" font-weight="600" text-anchor="middle">Linux VM</text>
+<rect x="623.111" y="390" width="72.4444" height="36" rx="9" fill="#fffdf7"/>
+<text x="659.333" y="413" font-size="13.5" font-weight="600" text-anchor="middle">Metal</text>
+<rect x="701.556" y="390" width="72.4444" height="36" rx="9" fill="#fffdf7"/>
+<text x="737.778" y="413" font-size="13.5" font-weight="600" text-anchor="middle">Audio</text>
+</svg>

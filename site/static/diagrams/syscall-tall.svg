@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 696" width="400" height="696" fill="#33302b" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif"><title>The way of a system call: Notepad, kernel32, ntdll, svc, seccomp, PocketNT’s handler, Linux, and back</title><defs><linearGradient id="coral"><stop stop-color="#ff9a76"/><stop offset="1" stop-color="#ffb3a7"/></linearGradient><linearGradient id="sun"><stop stop-color="#ffd23f"/><stop offset="1" stop-color="#ffe48a"/></linearGradient><linearGradient id="sky"><stop stop-color="#5cc8ff"/><stop offset="1" stop-color="#8fe3ff"/></linearGradient><linearGradient id="lime"><stop stop-color="#a5e65a"/><stop offset="1" stop-color="#cdf28a"/></linearGradient><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z"/></marker></defs>
+<rect width="400" height="696" rx="16" fill="#fff9ec"/>
+<rect x="16" y="16" width="368" height="288" rx="16" fill="url(#coral)"/>
+<text x="32" y="43" font-size="16" font-weight="700" text-anchor="start">Windows code</text>
+<rect x="16" y="360" width="368" height="320" rx="16" fill="url(#lime)"/>
+<text x="32" y="387" font-size="16" font-weight="700" text-anchor="start">PocketNT</text>
+<rect x="32" y="56" width="336" height="60" rx="12" fill="#fffdf7"/>
+<text x="200" y="82.8" font-size="18" font-weight="700" text-anchor="middle">Notepad</text>
+<text x="200" y="102.8" font-size="14.5" font-weight="400" text-anchor="middle">wants to open a file</text>
+<path d="M200 119L200 133" stroke="#33302b" stroke-width="2.2" marker-end="url(#a)"/>
+<rect x="32" y="136" width="336" height="60" rx="12" fill="#fffdf7"/>
+<text x="200" y="162.8" font-size="18" font-weight="700" text-anchor="middle">kernel32</text>
+<text x="200" y="182.8" font-size="14.5" font-weight="400" text-anchor="middle">CreateFileW</text>
+<path d="M200 199L200 213" stroke="#33302b" stroke-width="2.2" marker-end="url(#a)"/>
+<rect x="32" y="216" width="336" height="76" rx="12" fill="#fffdf7"/>
+<text x="200" y="241.3" font-size="18" font-weight="700" text-anchor="middle">ntdll</text>
+<text x="200" y="261.3" font-size="14.5" font-weight="400" text-anchor="middle">NtCreateFile:</text>
+<text x="200" y="280.3" font-size="14.5" font-weight="400" text-anchor="middle">svc, number in x8</text>
+<path d="M140 294L140 398" stroke="#33302b" stroke-width="2.2" marker-end="url(#a)"/>
+<text x="152" y="338" font-size="15" font-weight="600" text-anchor="start">seccomp</text>
+<path d="M236 398L236 294" stroke="#33302b" stroke-width="2.2" marker-end="url(#a)"/>
+<text x="248" y="338" font-size="15" font-weight="600" text-anchor="start">the answer, in x0</text>
+<rect x="32" y="402" width="336" height="78" rx="12" fill="#fffdf7"/>
+<text x="200" y="428.3" font-size="18" font-weight="700" text-anchor="middle">SIGSYS handler</text>
+<text x="200" y="448.3" font-size="14.5" font-weight="400" text-anchor="middle">saves the registers,</text>
+<text x="200" y="467.3" font-size="14.5" font-weight="400" text-anchor="middle">looks the number up</text>
+<path d="M200 482L200 500" stroke="#33302b" stroke-width="2.2" marker-end="url(#a)" marker-start="url(#a)"/>
+<rect x="32" y="502" width="336" height="78" rx="12" fill="#fffdf7"/>
+<text x="200" y="528.3" font-size="18" font-weight="700" text-anchor="middle">NtCreateFile</text>
+<text x="200" y="548.3" font-size="14.5" font-weight="400" text-anchor="middle">our own: paths, rights,</text>
+<text x="200" y="567.3" font-size="14.5" font-weight="400" text-anchor="middle">share modes, handles</text>
+<path d="M200 582L200 600" stroke="#33302b" stroke-width="2.2" marker-end="url(#a)" marker-start="url(#a)"/>
+<rect x="32" y="602" width="336" height="60" rx="12" fill="#fffdf7"/>
+<text x="200" y="628.8" font-size="18" font-weight="700" text-anchor="middle">Linux</text>
+<text x="200" y="648.8" font-size="14.5" font-weight="400" text-anchor="middle">openat, fcntl, …</text>
+</svg>

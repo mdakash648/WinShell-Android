@@ -1,0 +1,60 @@
+:root {
+  --ifm-color-primary: #0b5cad;
+  --ifm-color-primary-dark: #0a539c;
+  --ifm-color-primary-darker: #094e93;
+  --ifm-color-primary-darkest: #084079;
+  --ifm-color-primary-light: #0c65be;
+  --ifm-color-primary-lighter: #0d6ac7;
+  --ifm-color-primary-lightest: #0f78e1;
+  --ifm-background-color: #fff;
+  --ifm-font-color-base: #14202b;
+  --ifm-font-family-base: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  --ifm-heading-font-weight: 650;
+  --ifm-heading-line-height: 1.2;
+  --ifm-code-font-size: 90%;
+  --ifm-footer-background-color: #f3f6f8;
+  --soft: #4d5d6b;
+  --line: #cfd8df;
+  --paper: #f3f6f8;
+  --card: #fff;
+  --tint: #dfeaf5;
+}
+[data-theme='dark'] {
+  --ifm-color-primary: #6bb5f5;
+  --ifm-color-primary-dark: #4aa5f3;
+  --ifm-color-primary-darker: #3a9df2;
+  --ifm-color-primary-darkest: #1083e6;
+  --ifm-color-primary-light: #8cc5f7;
+  --ifm-color-primary-lighter: #9ccdf8;
+  --ifm-color-primary-lightest: #cde6fc;
+  --ifm-background-color: #0e151c;
+  --ifm-background-surface-color: #121b24;
+  --ifm-font-color-base: #e8eef3;
+  --ifm-footer-background-color: #0a1016;
+  --soft: #a3b2bf;
+  --line: #2b3946;
+  --paper: #0a1016;
+  --card: #16202a;
+  --tint: #17324a;
+}
+img { height: auto; }
+.navbar { box-shadow: none; border-bottom: 1px solid var(--line); }
+.footer { border-top: 1px solid var(--line); }
+.footer__copyright { text-align: left; font-size: 14px; color: var(--soft); max-width: 80ch; }
+.footer__copyright p { margin: 0 0 8px; }
+.markdown img { border-radius: 8px; }
+.markdown figure, .blog-figure { margin: 0 0 var(--ifm-leading); }
+.markdown figcaption, .blog-figure figcaption { color: var(--soft); font-size: 15px; margin-top: 8px; }
+.markdown figure img { display: block; width: 100%; height: auto; border: 1px solid var(--line); }
+article header h1, .markdown h1:first-child { --ifm-h1-font-size: 2.5rem; letter-spacing: -.02em; }
+.diagram img { display: block; width: 100%; max-width: 800px; }
+.markdown table { font-variant-numeric: tabular-nums; }
+.markdown table code { overflow-wrap: anywhere; }
+.markdown h1, .markdown h2, .markdown h3 { text-wrap: balance; }
+@media (max-width: 640px) {
+  .diagram img { max-width: 420px; margin: 0 auto; }
+  .markdown table { font-size: 15px; }
+  .markdown table th, .markdown table td { padding: 8px; }
+  .pagination-nav { grid-template-columns: 1fr; }
+  .pagination-nav__link--next { grid-column: auto; }
+}

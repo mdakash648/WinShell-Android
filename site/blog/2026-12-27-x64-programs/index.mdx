@@ -1,0 +1,66 @@
+---
+title: 'PocketNT 0.2.0 runs x64 Windows programs on Android'
+description: Programs for Intel and AMD processors run in PocketNT now, with Prism, the translator that Windows 11 for Arm brings. What works, how, and what to download.
+slug: x64-programs
+authors: [everettjf]
+date: 2026-12-27
+image: /images/calc-x64.jpg
+---
+
+import Video from '@site/src/components/Video';
+
+Since the first release, one request came up again and again: programs for Intel and AMD processors. PocketNT 0.2.0 runs them.
+LibreOffice, Audacity, Obsidian, qBittorrent and more start on an Android phone in their x64 versions, still without a virtual machine.
+
+![LibreOffice Calc for x64 on a Pixel 10 Pro, with a table of sales and a chart](/images/calc-x64.jpg)
+
+{/* truncate */}
+
+<Video show={['x64']} />
+
+## The translator was there already
+
+A phone's processor cannot run x64 code. A Windows on Arm laptop has the same problem, and Microsoft solved it: Windows 11 for Arm
+brings a translator, called Prism. It is part of the Windows that PocketNT installs, so there is nothing more to download.
+Update the app, and open an x64 program like any other.
+
+We did not write a translator. We taught PocketNT's kernel what Prism expects of Windows' kernel: a second view of the system's DLLs,
+threads that go on at x64 addresses after an exception, and memory that keeps the order x64 programs rely on.
+[The architecture](/docs/architecture) has the details.
+
+Only the program's own code is translated. Windows' DLLs stay ARM64 code, so a good part of the work runs at full speed. In
+7-Zip's benchmark the x64 version reaches 80 % of the ARM64 one on the same phone. Direct3D 11 on the GPU and sound work too.
+
+![Audacity 4 for x64 plays a stereo track](/images/audacity-x64.jpg)
+
+## Is there an ARM64 version? Take that one
+
+It runs natively, starts faster and needs less memory. x64 is for the programs that have no ARM64 version.
+
+32-bit programs (x86) do not run. That matters more than it sounds, since many 64-bit programs come in a 32-bit installer. PocketNT
+now says so when you open one. Look for a ZIP, a portable version or an MSI instead.
+
+## What we tested
+
+There is a new page for this: **[Software that runs](/software)**. It lists the programs we tested, for ARM64 and for x64, with the
+version, what to download, and what was tried. Some were only started and looked at, others had to do real work. LibreOffice was
+tested in depth, in both versions: texts, sheets with formulas and charts, slides and drawings, saved and read again.
+
+If a program on the list misbehaves, or yours is missing, each entry has a link to report it.
+
+## Also in this version
+
+- The screen no longer freezes when a window is closed, minimized or scrolled at the wrong moment.
+- File Explorer opens reliably right after the start, and batch files open from the desktop.
+- Games get the right keys, and Chinese text looks better in some programs.
+- Two contributions from [@villager1314](https://github.com/villager1314): copying the same text twice works, and sound plays on more phones.
+
+By now 23 pull requests came from the community. Thank you! The
+[changelog](https://github.com/everettjf/PocketNT/blob/main/CHANGELOG.md) has everything.
+
+## What comes next
+
+More programs, and more games: few have been tried so far. And more phones. We have one, a Pixel 10 Pro. If you have another,
+please try it and [tell us](https://github.com/everettjf/PocketNT/issues/new/choose) what works and what does not. A log helps a lot.
+
+- **[Download PocketNT 0.2.0](https://github.com/everettjf/PocketNT/releases/latest)**, and see [how to install it](/docs/install)

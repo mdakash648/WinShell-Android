@@ -1,0 +1,2 @@
+# cmd.exe looks for labels in lines that end as Windows has them.
+app/res/raw/get.cmd -text

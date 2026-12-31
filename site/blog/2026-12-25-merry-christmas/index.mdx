@@ -1,0 +1,63 @@
+---
+title: 'Merry Christmas! PocketNT runs Windows programs on your phone'
+description: The first public version of PocketNT is out. It runs unmodified Windows on ARM64 programs natively on Android.
+slug: merry-christmas
+authors: [everettjf]
+date: 2026-12-25
+image: /images/cover.jpg
+---
+
+import Video from '@site/src/components/Video';
+
+It is Christmas, and there is something to unwrap: the first public version of PocketNT. It runs Windows programs on an Android
+phone. Real ones, unmodified, on the phone's own processor, with no virtual machine, no translation and no JIT.
+
+<Video show={['first']} />
+
+{/* truncate */}
+
+## What is in the box
+
+You need an arm64 phone and nothing else, no computer and no adb. The app downloads Windows 11 for Arm from Microsoft's
+server, checks it, installs it, and opens a desktop:
+
+![A Windows desktop on a phone, with the Start menu open](/images/start.jpg)
+
+Then there are programs. File Explorer copies, moves and undoes. PowerShell runs, and with it the .NET Framework. Task Manager,
+Registry Editor, 7-Zip, Notepad++, PuTTY and Microsoft Edge start. MSI packages install. Direct3D 11 draws on the phone's GPU.
+
+![File Explorer with its ribbon and the user's folders](/images/explorer.jpg)
+
+It is made for a phone, too. One finger scrolls and two zoom. The keyboard comes when you tap where text goes. And any program can
+leave the desktop and become an Android window of its own, with an icon on the Home screen.
+
+![The window switcher with thumbnails of PowerShell, Task Manager and File Explorer](/images/switcher.jpg)
+
+## How can that work?
+
+A phone and a Windows on Arm laptop have the same kind of processor, so the programs' instructions run as they are. What a Windows
+program misses on Android is the *kernel* below it, the part that hands out memory, opens files and shows windows.
+
+PocketNT is that kernel, written from scratch, and it is an ordinary Android app. The programs and the libraries they load are
+Microsoft's own; you get them from Microsoft, and you need a license for Windows. Our app contains none of them.
+[The next post](/blog/how-pocketnt-works) opens it up and shows the parts.
+
+## What it is not, yet
+
+This is a first version. Many programs will not start. Programs for Intel and AMD processors do not run, by design. Store apps and
+Settings do not either. And it has been tested on one phone, a Pixel 10 Pro, because that is the one we have. If yours is
+another, [your report](https://github.com/everettjf/PocketNT/issues) is the most useful present you can give back.
+
+## Thank you, iDroid
+
+Without [iDroid](https://github.com/tiann/iDroid) there would be no PocketNT. It runs iOS on Android, and it showed
+that another system's programs can live on a phone natively, on a kernel made for them. The code here is our own; the
+idea came from there.
+
+## Unwrap it
+
+- **[Download the APK](https://github.com/everettjf/PocketNT/releases/latest)**, and see [how to install it](/docs/install)
+- **[Read the source](https://github.com/everettjf/PocketNT)**, which is free software under the GPL-3.0
+- **Talk to us** on [Discord](https://discord.gg/GJquA7AbEs) or [Telegram](https://t.me/pocketnt)
+
+Merry Christmas!
