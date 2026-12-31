@@ -12,6 +12,7 @@ jobs:
     timeout-minutes: 30
     env:
       POCKETNT_REQUIRE_ARM64EC: 1
+      POCKETNT_RELEASE: 1
       POCKETNT_APP_ID: ${{ github.event.inputs.app_id || 'com.winshell.android' }}
     steps:
       - uses: actions/checkout@v4
