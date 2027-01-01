@@ -118,8 +118,10 @@ static bool show(bool held) {
 void step(bool back) {
     if (!g_shown) {
         if (!show(true)) return;
-        // From a program's window to the one before it; from the desktop to the first.
-        if (g_all.size() > 1 && GetForegroundWindow() != g_all[0].window) g_selected = back ? 0 : -1;
+        // From a program's window (or a dialog it owns) to the one before it; from the desktop to the first.
+        HWND front = GetForegroundWindow();
+        HWND owner = front ? GetAncestor(front, GA_ROOTOWNER) : nullptr;
+        if (g_all.size() > 1 && front != g_all[0].window && owner != g_all[0].window) g_selected = back ? 0 : -1;
         SetTimer(g_window, kWatch, 30, nullptr);
     }
     int n = static_cast<int>(g_all.size());

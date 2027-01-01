@@ -400,7 +400,9 @@ abstract class PanelActivity extends Activity implements Link.Listener {
         Gamepads pads = gamepads();
         if (pads != null && pads.key(e)) return true;
         if (panel != null && panel.isShown() && bar.getVisibility() != View.VISIBLE && panel.backOfMouse(e)) return true;
-        if (panel != null && panel.isShown() && !panel.hasFocus() && bar.getVisibility() != View.VISIBLE && PanelView.fromKeyboard(e))
+        if (panel != null && panel.isShown() && !panel.hasFocus() && bar.getVisibility() != View.VISIBLE
+                && (PanelView.fromKeyboard(e) || KeyEvent.isModifierKey(e.getKeyCode())
+                || e.getKeyCode() == KeyEvent.KEYCODE_TAB || e.isAltPressed() || e.isMetaPressed() || e.isCtrlPressed()))
             panel.requestFocus();
         return super.dispatchKeyEvent(e);
     }

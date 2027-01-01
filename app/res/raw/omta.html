@@ -2930,8 +2930,9 @@ class SoftKeyboard {
     ALT_COMBO_GRID = KB_CONFIG.altComboGrid;
 
     TAB_COMBO_GRID = [
-        [{ t: 'Ctrl+Tab', ch: '\x1b[27;5;9~' }, { t: 'Ctrl+Shift+Tab', ch: '\x1b[27;6;9~' }],
-        [{ t: 'Shift+Tab', ch: '\x1b[Z' }, { t: 'Win+Tab', ch: '\x1b[9;9u' }],
+        [{ t: 'Ctrl+Tab', vk: 9, mask: 2 }, { t: 'Ctrl+Shift+Tab', vk: 9, mask: 3 }],
+        [{ t: 'Alt+Tab', vk: 9, mask: 4 }, { t: 'Alt+Shift+Tab', vk: 9, mask: 5 }],
+        [{ t: 'Shift+Tab', vk: 9, mask: 1 }, { t: 'Win+Tab', vk: 9, mask: 8 }],
     ]
 
     _symLayout = 'common';
@@ -3133,10 +3134,10 @@ class SoftKeyboard {
                         this.showNumberPad();
                     }, this._lpDelay);
                 } else if (lp === 'combos') {
-                    // 长按 Ctrl/Alt/Tab：data-grid 选网格，拖选提交。
+                    // 长按 Ctrl/Alt/Tab/Win：data-grid 选网格，拖选提交。
                     holdTimer = setTimeout(() => {
                         holdTimer = null;
-                        if (stale() || this._swiping || (btn.id === 'win' && held?.used)) return;
+                        if (stale() || this._swiping || window.__omtModHeldUsed?.(btn)) return;
                         this._lpConsumed = true;
                         this._vibrate(15);
                         this.openComboPopup(btn);
@@ -3153,6 +3154,11 @@ class SoftKeyboard {
             if (staleTouch) {
                 // 迟到的 touchend(事务已被 cancelAllHolds 作废):只做收尾,
                 // popup 以 cancel 关闭,绝不提交/补发按键到切换后的 session。
+                this._lpFired = false;
+                if (this._popup) this.closePopup(true);
+                return;
+            }
+            if (window.__omtConsumeModSkipClick?.(btn)) {
                 this._lpFired = false;
                 if (this._popup) this.closePopup(true);
                 return;
@@ -3893,7 +3899,8 @@ class SoftKeyboard {
         inner.style.opacity = '';
         popup.classList.remove('kp-cancel');
         const isTab = btn.dataset.grid === 'tab';
-        const grid = btn.dataset.grid === 'win' ? WIN_GRID : isTab ? this.TAB_COMBO_GRID
+        const isWin = btn.dataset.grid === 'win';
+        const grid = isWin ? WIN_GRID : isTab ? this.TAB_COMBO_GRID
             : btn.dataset.grid === 'alt' ? this.ALT_COMBO_GRID : this.CTRL_COMBO_GRID;
         const cells = [];
         grid.forEach(row => row.forEach(c => {
@@ -3901,11 +3908,11 @@ class SoftKeyboard {
             item.className = 'kp-item';
             item.textContent = c.t;
             inner.appendChild(item);
-            cells.push({ el: item, ch: c.ch });
+            cells.push({ el: item, ch: c.ch, vk: c.vk, mask: c.mask });
         }));
         popup.classList.add('open', 'kp-grid');
         popup.classList.toggle('kp-tab-grid', isTab);
-        popup.classList.toggle('kp-win-grid', btn.dataset.grid === 'win');
+        popup.classList.toggle('kp-win-grid', isWin);
 
         // 定位:与 openPopup 相同(键正上方,clamp 进视口)
         const r = btn.getBoundingClientRect();
@@ -3916,7 +3923,8 @@ class SoftKeyboard {
         if (top < 44) top = 44;
         popup.style.left = left + 'px';
         popup.style.top = top + 'px';
-        this._popup = { key: null, cells, sel: null, grid: isTab ? 'tab' : true };
+        window.__omtMarkModPopup?.(btn);
+        this._popup = { key: null, cells, sel: null, grid: isTab ? 'tab' : true, owner: btn.id || '' };
         this._setPopupSel(cells[isTab ? 2 : 4].el);
     }
 
@@ -3932,8 +3940,10 @@ class SoftKeyboard {
         const dx = t.clientX - o.x;
         const dy = t.clientY - o.y;
         if (p.grid === 'tab') {
-            const cell = p.cells[(dy <= -20 ? 0 : 2) + (dx >= 20 ? 1 : 0)];
-            if (cell.el !== p.sel) {
+            const col = dx >= 20 ? 1 : 0;
+            const row = dy <= -20 ? 0 : dy >= 20 ? 2 : 1;
+            const cell = p.cells[row * 2 + col];
+            if (cell && cell.el !== p.sel) {
                 this._vibrate(8);
                 this._setPopupSel(cell.el);
             }
@@ -4009,8 +4019,11 @@ class SoftKeyboard {
         popup.querySelectorAll('.kp-item').forEach(el => el.classList.remove('sel'));
         if (cancel || p.cancelled) return; // 拖出取消:松手不发送任何内容
         const selCell = p.cells.find(c => c?.el === p.sel);
-        if (selCell && selCell.ch !== undefined && selCell.ch !== p.key) {
-            if (typeof selCell.ch === 'number') Phone.press(selCell.ch, 8);
+        if (selCell && typeof selCell.vk === 'number') {
+            Phone.press(selCell.vk, selCell.mask || 0);
+            this.clearModifiers();
+        } else if (selCell && selCell.ch !== undefined && selCell.ch !== p.key) {
+            if (typeof selCell.ch === 'number') Phone.press(selCell.ch, selCell.mask ?? 8);
             else this._sendLiteral(selCell.ch);
             this.clearModifiers();
         } else if (p.key != null) {
@@ -4131,6 +4144,7 @@ class SoftKeyboard {
             const el = document.getElementById(id);
             if (el) el.classList.remove('active');
         });
+        window.__omtSyncModHighlight?.();
         this.updateKeyLabels();
     }
 
@@ -4758,26 +4772,90 @@ byId('autoOpen').checked = Phone.autoOpen();
 byId('autoOpen').onchange = e => Phone.setAutoOpen(e.target.checked);
 
 const win = byId('win');
-let held = null, armed = false;
+const altBtn = byId('skAlt2');
+const ctrlBtn = byId('skCtrl2');
+let held = null, altHeld = null, ctrlHeld = null;
+let altSkipClick = false, ctrlSkipClick = false;
 function highlight() {
-    win.classList.toggle('active', !!held || armed);
+    win.classList.toggle('active', !!held);
 }
+window.__omtSyncModHighlight = () => {
+    if (altHeld) altBtn?.classList.add('active');
+    if (ctrlHeld) ctrlBtn?.classList.add('active');
+};
+window.__omtModHeldUsed = btn =>
+    (btn.id === 'win' && !!held?.used)
+    || (btn.id === 'skAlt2' && !!altHeld?.used)
+    || (btn.id === 'skCtrl2' && !!ctrlHeld?.used);
+window.__omtMarkModPopup = btn => {
+    if (btn.id === 'win' && held) held.popup = true;
+    else if (btn.id === 'skAlt2' && altHeld) altHeld.popup = true;
+    else if (btn.id === 'skCtrl2' && ctrlHeld) ctrlHeld.popup = true;
+};
+window.__omtConsumeModSkipClick = btn => {
+    if (btn.id === 'skAlt2' && (altSkipClick || altHeld?.used)) {
+        altSkipClick = false;
+        if (altHeld) altHeld.consumed = true;
+        return true;
+    }
+    if (btn.id === 'skCtrl2' && (ctrlSkipClick || ctrlHeld?.used)) {
+        ctrlSkipClick = false;
+        if (ctrlHeld) ctrlHeld.consumed = true;
+        return true;
+    }
+    return false;
+};
 win.onpointerdown = e => {
     win.setPointerCapture(e.pointerId);
-    held = { id: e.pointerId, used: false };
+    held = { id: e.pointerId, used: false, popup: false };
     highlight();
 };
 win.onpointerup = e => {
     if (held?.id !== e.pointerId) return;
-    // First tap arms a chord. Tap again to send Win alone, without a timer.
-    const tap = !held.used && !kb._popup && !kb._swiping;
-    if (tap && armed) Phone.press(91, 0);
-    armed = tap && !armed;
+    // Single tap opens Start immediately; hold + key sends Win+key; long-press opens WIN_GRID.
+    const tap = !held.used && !held.popup && !kb._popup && !kb._swiping;
+    if (tap) Phone.press(91, 0);
     held = null;
     highlight();
 };
-win.onpointercancel = () => { held = null; armed = false; highlight(); };
+win.onpointercancel = () => { held = null; highlight(); };
 win.oncontextmenu = e => e.preventDefault();
+if (altBtn) {
+    altBtn.addEventListener('pointerdown', e => {
+        altSkipClick = false;
+        altHeld = { id: e.pointerId, used: false, popup: false, consumed: false };
+        altBtn.classList.add('active');
+    });
+    altBtn.addEventListener('pointerup', e => {
+        if (altHeld?.id !== e.pointerId) return;
+        if (altHeld.used && !altHeld.consumed) altSkipClick = true;
+        altHeld = null;
+        if (!kb.modifiers.alt) altBtn.classList.remove('active');
+    });
+    altBtn.addEventListener('pointercancel', () => {
+        altHeld = null;
+        altSkipClick = false;
+        if (!kb.modifiers.alt) altBtn.classList.remove('active');
+    });
+}
+if (ctrlBtn) {
+    ctrlBtn.addEventListener('pointerdown', e => {
+        ctrlSkipClick = false;
+        ctrlHeld = { id: e.pointerId, used: false, popup: false, consumed: false };
+        ctrlBtn.classList.add('active');
+    });
+    ctrlBtn.addEventListener('pointerup', e => {
+        if (ctrlHeld?.id !== e.pointerId) return;
+        if (ctrlHeld.used && !ctrlHeld.consumed) ctrlSkipClick = true;
+        ctrlHeld = null;
+        if (!kb.modifiers.ctrl) ctrlBtn.classList.remove('active');
+    });
+    ctrlBtn.addEventListener('pointercancel', () => {
+        ctrlHeld = null;
+        ctrlSkipClick = false;
+        if (!kb.modifiers.ctrl) ctrlBtn.classList.remove('active');
+    });
+}
 
 // Convert OMTA key names directly to Windows virtual keys. No key is left
 // down while waiting for a second finger, after cancellation or on blur.
@@ -4790,10 +4868,24 @@ function keyStroke(key, mods) {
     if (/^[a-z0-9]$/i.test(key)) vk = key.toUpperCase().charCodeAt(0);
     if (/^F([1-9]|1[012])$/.test(key)) vk = 111 + Number(key.slice(1));
     const shifted = mods.shift || (mods.caps && /^[a-z]$/i.test(key));
-    const mask = (shifted ? 1 : 0) | (mods.ctrl ? 2 : 0) | (mods.alt ? 4 : 0)
-        | (armed || held ? 8 : 0);
-    if (held) held.used = true;
-    armed = false;
+    const mask = (shifted ? 1 : 0) | ((mods.ctrl || ctrlHeld) ? 2 : 0) | ((mods.alt || altHeld) ? 4 : 0)
+        | (held ? 8 : 0);
+    if (held) {
+        held.used = true;
+        if (kb._popup?.owner === 'win') kb.closePopup(true);
+    }
+    if (altHeld) {
+        altHeld.used = true;
+        altHeld.consumed = false;
+        altSkipClick = true;
+        if (kb._popup?.owner === 'skAlt2') kb.closePopup(true);
+    }
+    if (ctrlHeld) {
+        ctrlHeld.used = true;
+        ctrlHeld.consumed = false;
+        ctrlSkipClick = true;
+        if (kb._popup?.owner === 'skCtrl2') kb.closePopup(true);
+    }
     highlight();
     if (vk) Phone.press(vk, mask);
     else Phone.text(shifted ? key.toUpperCase() : key);
@@ -4829,8 +4921,8 @@ let floating;
 const WIN_GRID = [
     [['E',69], ['R',82], ['Tab',9]],
     [['←',37], ['D',68], ['→',39]],
-    [['↑',38], ['S',83], ['↓',40]],
-].map(row => row.map(([name, vk]) => ({t:'Win+' + name, ch:vk})));
+    [['M',77], ['S',83], ['A',65]],
+].map(row => row.map(([name, vk]) => ({t:'Win+' + name, vk, mask:8})));
 function report() {
     const rects = [dock, ...document.querySelectorAll(
         '#kbSettingsPanel.open,#kbLibraryPanel:not([hidden]),dialog[open],.floating-keyboard-control,.floating-keyboard-resize'
@@ -4925,6 +5017,10 @@ window.refreshClipboard = () => {
 };
 window.resetKeys = () => {
     win.onpointercancel();
+    altHeld = null;
+    ctrlHeld = null;
+    altSkipClick = false;
+    ctrlSkipClick = false;
     kb.cancelAllHolds();
     kb.clearModifiers();
 };

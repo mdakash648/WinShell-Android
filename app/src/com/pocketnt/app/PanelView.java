@@ -2123,14 +2123,20 @@ final class PanelView extends View {
     /** Presses a key with what is held for it. */
     void press(int vk) {
         if (link == null) return;
-        int[][] all = {{CTRL, 0x11}, {ALT, 0x12}, {SHIFT, 0x10}, {WIN, 0x5B}};
-        for (int[] m : all) if ((latched & m[0]) != 0) link.key(m[1], true);
-        link.press(vk);
-        for (int[] m : all) if ((latched & m[0]) != 0) link.key(m[1], false);
+        pressWithMask(vk, latched);
         if (latched != 0) {
             latched = 0;
             onLatched.run();
         }
+    }
+
+    /** Presses a key with an explicit modifier bitmask without disturbing KeyRow's latched state. */
+    void pressWithMask(int vk, int mask) {
+        if (link == null) return;
+        int[][] all = {{CTRL, 0x11}, {ALT, 0x12}, {SHIFT, 0x10}, {WIN, 0x5B}};
+        for (int[] m : all) if ((mask & m[0]) != 0) link.key(m[1], true);
+        link.press(vk);
+        for (int i = all.length - 1; i >= 0; i--) if ((mask & all[i][0]) != 0) link.key(all[i][1], false);
     }
 
     /** Presses a key with a modifier and whatever the row latched for it, once. */
@@ -2144,7 +2150,7 @@ final class PanelView extends View {
                 link.key(all[i][1], true);
             }
         link.press(vk);
-        for (int i = 0; i < all.length; i++) if (down[i]) link.key(all[i][1], false);
+        for (int i = all.length - 1; i >= 0; i--) if (down[i]) link.key(all[i][1], false);
         if (latched != 0) {
             latched = 0;
             onLatched.run();
@@ -2166,7 +2172,10 @@ final class PanelView extends View {
 
     /** The window lost the focus: what was held will not be seen going up. */
     void releaseKeys() {
-        for (int vk : held.values()) link.key(vk, false);
+        if (link != null) {
+            if (!held.isEmpty()) link.key(0, true);
+            for (int vk : held.values()) link.key(vk, false);
+        }
         held.clear();
         releaseVirtualMouse();
     }

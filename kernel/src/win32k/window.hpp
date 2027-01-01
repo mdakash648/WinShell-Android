@@ -265,6 +265,7 @@ struct LlKey {
     bool quiet = false;
     u8 key = 0, mods = 0;  // as they were when the key went down or up, for hot keys
     bool win_tap = false;  // the Windows key, and no other meanwhile
+    bool repeat = false;   // auto-repeat while the key was already down
 };
 
 struct LlMouse {
@@ -546,7 +547,7 @@ constexpr u32 kShellCreated = 1, kShellDestroyed = 2, kShellActivated = 4, kShel
               kShellFlash = 0x8006;
 void shell_event(u32 code, Window* w);
 void shell_task_list();  // the user asks for the Start menu
-bool hot_key(u8 vk, u32 mods);  // a key went down: whether a program had asked for it
+bool hot_key(u8 vk, u32 mods, bool repeat = false);  // a key went down: whether a program had asked for it
 void window_event(u32 event, u64 hwnd, i32 object = OBJID_WINDOW, i32 child = 0);
 void deliver_events(Call& c, Queue& q);
 void hooks_gone(u32 tid);

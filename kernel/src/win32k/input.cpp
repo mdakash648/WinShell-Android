@@ -399,11 +399,12 @@ void switch_language(bool with_ctrl, bool right_shift, bool injected) {
 
 // A hot key goes to the program that asked for it, and some keys open Start; the others are for the window in front. Hooks for all
 // keys (WH_KEYBOARD_LL) come before this, and what one of them keeps does not get here.
-bool system_key(u8 vk, bool down, u32 mods, bool win_tap) {
+bool system_key(u8 vk, bool down, u32 mods, bool win_tap, bool repeat) {
     Input& in = input_state();
-    if (down && hot_key(vk, mods)) {
+    if (down && hot_key(vk, mods, repeat)) {
         in.eaten = vk;
         in.alt_alone = false;
+        in.win_alone = false;
         return true;
     }
     if (!down && vk == in.eaten) {
@@ -457,8 +458,9 @@ void key(u8 vk, bool down, bool extended = false, char16_t types = 0, bool injec
     if (is_win && down && !was_down) in.win_alone = !(mods & 7);
     else if (!is_win && down) in.win_alone = false;
     const bool win_tap = is_win && !down && in.win_alone;
+    if (win_tap) in.win_alone = false;
     const u32 ll_owner = ll_key_hook_owner();
-    if (!ll_owner && system_key(vk, down, mods, win_tap)) return;
+    if (!ll_owner && system_key(vk, down, mods, win_tap, was_down)) return;
     if (is_alt && down && !was_down) in.alt_alone = !(mods & 3) && vk != 0xA5;  // the right Alt is AltGr, not a menu key
     else if (!is_alt && down) in.alt_alone = false;
     Window* tgt = keyboard_target();
@@ -494,6 +496,7 @@ void key(u8 vk, bool down, bool extended = false, char16_t types = 0, bool injec
         lk.key = vk;
         lk.mods = static_cast<u8>(mods);
         lk.win_tap = win_tap;
+        lk.repeat = was_down;
         if (to_ll_hooks(ll_owner, lk, call)) return;
     }
     if (quiet) return;
@@ -850,7 +853,7 @@ void deliver_mouse(const LlMouse& m) {
 }
 
 void deliver_legacy_key(const LlKey& k) {
-    if (system_key(k.key, !(k.flags & 0x80), k.mods, k.win_tap) || k.quiet) return;
+    if (system_key(k.key, !(k.flags & 0x80), k.mods, k.win_tap, k.repeat) || k.quiet) return;
     Window* w = k.target ? window(k.target) : nullptr;
     if (!w) w = keyboard_target();
     post_input(w, k.msg, k.legacy_vk, k.legacy_lp);
@@ -869,6 +872,7 @@ void input_line(const std::string& line) {
             Input& in = input_state();
             in.alt_alone = in.win_alone = false;
             in.lang_pending = 0;
+            in.eaten = 0;
         } else host_key(static_cast<u8>(vk), down != 0, static_cast<char16_t>(ch));
         break;
     }

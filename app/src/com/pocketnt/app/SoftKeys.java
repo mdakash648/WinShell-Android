@@ -224,10 +224,7 @@ final class SoftKeys extends FrameLayout {
 
         @JavascriptInterface public void press(int vk, int mask) {
             if (vk < 1 || vk > 254 || mask < 0 || mask > 15) return;
-            active(() -> {
-                if (panel.latched() != mask) panel.latch(panel.latched() ^ mask);
-                panel.press(vk);
-            });
+            active(() -> panel.pressWithMask(vk, mask));
         }
 
         @JavascriptInterface public void text(String text) {

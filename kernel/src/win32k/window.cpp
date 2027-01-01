@@ -838,12 +838,12 @@ NTSYS(NtUserUnregisterHotKey) {
     return 0;
 }
 
-bool hot_key(u8 vk, u32 mods) {
+bool hot_key(u8 vk, u32 mods, bool repeat) {
     // The order of the bits is another one here.
     u32 want = (mods & 4 ? 1 : 0) | (mods & 2) | (mods & 1 ? 4 : 0) | (mods & 8);
     for (auto& k : state().hot_keys) {
         if (k.vk != vk || (k.mods & 15) != want) continue;
-        if ((k.mods & MOD_NOREPEAT) && input_state().eaten == vk) return true;
+        if ((k.mods & MOD_NOREPEAT) && repeat && input_state().eaten == vk) return true;
         u64 lp = want | (u64(vk) << 16);
         if (k.hwnd) post_message(window(k.hwnd), 0x312 /*WM_HOTKEY*/, k.id, lp);
         else post_thread_message(k.tid, 0x312, k.id, lp);

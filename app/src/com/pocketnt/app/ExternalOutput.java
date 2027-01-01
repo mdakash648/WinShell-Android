@@ -556,7 +556,9 @@ final class ExternalOutput {
         public boolean dispatchKeyEvent(KeyEvent e) {
             Gamepads pads = session.gamepads();
             if (pads != null && pads.key(e)) return true;
-            if (displayView != null && PanelView.fromKeyboard(e) && !displayView.hasFocus()) {
+            if (displayView != null && !displayView.hasFocus()
+                    && (PanelView.fromKeyboard(e) || KeyEvent.isModifierKey(e.getKeyCode())
+                    || e.getKeyCode() == KeyEvent.KEYCODE_TAB || e.isAltPressed() || e.isMetaPressed() || e.isCtrlPressed())) {
                 displayView.requestFocus();
             }
             return super.dispatchKeyEvent(e);
@@ -901,6 +903,7 @@ final class ExternalOutput {
         void releaseKeys() {
             Link link = session.link();
             if (link != null) {
+                if (!held.isEmpty()) link.key(0, true);
                 for (int vk : held.values()) link.key(vk, false);
             }
             held.clear();
