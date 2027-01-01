@@ -2033,7 +2033,9 @@ final class PanelView extends View {
         if (shift) return onKeyDown(keyCode, event) && !first;
         if (keyCode == KeyEvent.KEYCODE_ALT_LEFT || keyCode == KeyEvent.KEYCODE_ALT_RIGHT
                 || keyCode == KeyEvent.KEYCODE_CTRL_LEFT || keyCode == KeyEvent.KEYCODE_CTRL_RIGHT
-                || keyCode == KeyEvent.KEYCODE_META_LEFT || keyCode == KeyEvent.KEYCODE_META_RIGHT)
+                || keyCode == KeyEvent.KEYCODE_META_LEFT || keyCode == KeyEvent.KEYCODE_META_RIGHT
+                || keyCode == KeyEvent.KEYCODE_CAPS_LOCK || keyCode == KeyEvent.KEYCODE_NUM_LOCK
+                || keyCode == KeyEvent.KEYCODE_SCROLL_LOCK)
             return onKeyDown(keyCode, event);
         if ((!composing.isEmpty() && !commandHeld(event)) || virtualKey(keyCode) == 0) return false;
         // Some show what they compose in a window of their own and do not tell: Backspace, Esc and the arrows may be for that.
@@ -2042,7 +2044,7 @@ final class PanelView extends View {
                 || (keyCode >= KeyEvent.KEYCODE_DPAD_UP && keyCode <= KeyEvent.KEYCODE_DPAD_RIGHT)
                 || keyCode == KeyEvent.KEYCODE_PAGE_UP || keyCode == KeyEvent.KEYCODE_PAGE_DOWN)) return false;
         if ((keyboardWanted || composingKeys) && !keysForWindows && !commandHeld(event)
-                && (keyCode == KeyEvent.KEYCODE_SPACE || keyCode == KeyEvent.KEYCODE_CAPS_LOCK || event.getUnicodeChar() != 0))
+                && (keyCode == KeyEvent.KEYCODE_SPACE || event.getUnicodeChar() != 0))
             return false;
         return onKeyDown(keyCode, event);
     }
@@ -2189,7 +2191,7 @@ final class PanelView extends View {
     private static final int[] MARK_KEYS = {0xBC, 0xBE, 0xBF, 0xBA, 0xDE, 0xDB, 0xDD, 0xDC, 0xBD, 0xBB, 0xC0};
 
     /** What a key types on a US keyboard, 0 for keys that are not characters. */
-    private static int usCharacter(int keyCode, boolean shift) {
+    static int usCharacter(int keyCode, boolean shift) {
         if (keyCode >= KeyEvent.KEYCODE_A && keyCode <= KeyEvent.KEYCODE_Z)
             return (shift ? 'A' : 'a') + keyCode - KeyEvent.KEYCODE_A;
         if (keyCode >= KeyEvent.KEYCODE_0 && keyCode <= KeyEvent.KEYCODE_9)
@@ -2201,7 +2203,7 @@ final class PanelView extends View {
     }
 
     /** Windows' code of a key, 0 if it has none here. */
-    private static int virtualKey(int keyCode) {
+    static int virtualKey(int keyCode) {
         if (keyCode >= KeyEvent.KEYCODE_A && keyCode <= KeyEvent.KEYCODE_Z) return 'A' + keyCode - KeyEvent.KEYCODE_A;
         if (keyCode >= KeyEvent.KEYCODE_0 && keyCode <= KeyEvent.KEYCODE_9) return '0' + keyCode - KeyEvent.KEYCODE_0;
         if (keyCode >= KeyEvent.KEYCODE_F1 && keyCode <= KeyEvent.KEYCODE_F12) return 0x70 + keyCode - KeyEvent.KEYCODE_F1;
@@ -2220,6 +2222,7 @@ final class PanelView extends View {
             case KeyEvent.KEYCODE_ALT_LEFT: return 0x12;
             case KeyEvent.KEYCODE_ALT_RIGHT: return 0xA5;  // VK_RMENU: with AltGr layouts it types characters
             case KeyEvent.KEYCODE_BREAK: return 0x13;
+            case KeyEvent.KEYCODE_CAPS_LOCK: return 0x14;
             case KeyEvent.KEYCODE_ESCAPE: return 0x1B;
             case KeyEvent.KEYCODE_SPACE: return 0x20;
             case KeyEvent.KEYCODE_PAGE_UP: return 0x21;
@@ -2233,9 +2236,10 @@ final class PanelView extends View {
             case KeyEvent.KEYCODE_SYSRQ: return 0x2C;
             case KeyEvent.KEYCODE_INSERT: return 0x2D;
             case KeyEvent.KEYCODE_FORWARD_DEL: return 0x2E;
-            case KeyEvent.KEYCODE_META_LEFT:
-            case KeyEvent.KEYCODE_META_RIGHT: return 0x5B;
+            case KeyEvent.KEYCODE_META_LEFT: return 0x5B;
+            case KeyEvent.KEYCODE_META_RIGHT: return 0x5C;
             case KeyEvent.KEYCODE_MENU: return 0x5D;
+            case KeyEvent.KEYCODE_NUM_LOCK: return 0x90;
             case KeyEvent.KEYCODE_SCROLL_LOCK: return 0x91;
             case KeyEvent.KEYCODE_NUMPAD_MULTIPLY: return 0x6A;
             case KeyEvent.KEYCODE_NUMPAD_ADD: return 0x6B;

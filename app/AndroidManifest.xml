@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.pocketnt.app"
-    android:versionCode="67"
-    android:versionName="0.6.3">
+    android:versionCode="68"
+    android:versionName="0.6.5">
 
     <!-- It needs Android 10 (29); Older has what differs before 12. On older ones it can be installed to say so: OldAndroid. -->
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="36" />
@@ -123,6 +123,18 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Runs the user's Windows programs, which would lose their work if they ended" />
+        </service>
+        <service
+            android:name=".ShortcutCaptureService"
+            android:exported="true"
+            android:label="@string/shortcut_capture_name"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/shortcut_capture" />
         </service>
         <provider
             android:name=".WindowsFiles"

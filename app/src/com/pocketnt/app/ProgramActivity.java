@@ -130,6 +130,7 @@ public final class ProgramActivity extends PanelActivity {
         view = new Link(session.kernel.socket(), hwnd, size[0], size[1], this);
         panel.attach(view, desktopDpi());
         if (hasWindowFocus()) view.focus();
+        ShortcutCaptureService.setActive(this, view, hasWindowFocus() && (bar == null || bar.getVisibility() != View.VISIBLE));
         panel.post(this::onSize);
     }
 

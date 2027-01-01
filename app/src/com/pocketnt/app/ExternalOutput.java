@@ -542,6 +542,7 @@ final class ExternalOutput {
         @Override
         public void onWindowFocusChanged(boolean focused) {
             super.onWindowFocusChanged(focused);
+            ShortcutCaptureService.setActive(this, session.link(), focused && session.link() != null);
             if (!focused) releaseKeys();
             matchMouse();
         }

@@ -234,6 +234,7 @@ abstract class PanelActivity extends Activity implements Link.Listener {
     @Override
     protected void onStop() {
         getSystemService(InputManager.class).unregisterInputDeviceListener(devices);
+        ShortcutCaptureService.setActive(this, null, false);
         super.onStop();
         shown = false;
         onSize();
@@ -253,6 +254,7 @@ abstract class PanelActivity extends Activity implements Link.Listener {
         if (focused) session.nowAt(this);  // also during the setup: the focus does not come again when the desktop takes its place
         if (panel == null) return;
         if (!focused) {
+            ShortcutCaptureService.setActive(this, null, false);
             if (externalKeys != null) externalKeys.release();
             screenKeys.release();
             if (soft != null) soft.reset();
@@ -265,12 +267,14 @@ abstract class PanelActivity extends Activity implements Link.Listener {
         session.sendClipboard();
         if (link() != null) link().focus();
         matchCapture();
+        ShortcutCaptureService.setActive(this, link(), bar.getVisibility() != View.VISIBLE && link() != null);
     }
 
     // ---- A mouse or trackpad for Windows alone ----
 
     private TextView captureButton;
     private TextView keysButton;  // the same for a keyboard with keys: its letters do not go to Android's input method first
+    private TextView shortcutCaptureButton;
     private boolean held;  // a game turns its view with the mouse, which would stop at the edge of the screen
 
     private boolean wantsCapture() {
@@ -289,6 +293,15 @@ abstract class PanelActivity extends Activity implements Link.Listener {
         panel.keysForWindows(keys);
         keysButton.setVisibility(PanelView.hasKeyboard() ? View.VISIBLE : View.GONE);
         keysButton.setText(keys ? "\u2713 " + getString(R.string.bar_keys) : getString(R.string.bar_keys));
+        if (shortcutCaptureButton != null) {
+            boolean show = Build.VERSION.SDK_INT < 37;
+            shortcutCaptureButton.setVisibility(show ? View.VISIBLE : View.GONE);
+            if (show) {
+                boolean enabled = ShortcutCaptureService.isEnabled(this);
+                shortcutCaptureButton.setText(enabled ? "\u2713 " + getString(R.string.bar_shortcut_capture)
+                        : getString(R.string.bar_shortcut_capture));
+            }
+        }
         captureButton.setText(wantsCapture() ? "\u2713 " + getString(R.string.bar_capture_mouse) : getString(R.string.bar_capture_mouse));
     }
 
@@ -330,6 +343,19 @@ abstract class PanelActivity extends Activity implements Link.Listener {
             final var settings = getSharedPreferences("app", MODE_PRIVATE);
             settings.edit().putBoolean("keys_windows", !settings.getBoolean("keys_windows", false)).apply();
             matchCapture();
+        });
+        shortcutCaptureButton = barButton(R.string.bar_shortcut_capture, R.drawable.ic_pc_key, () -> {
+            new AlertDialog.Builder(this)
+                    .setTitle(R.string.bar_shortcut_capture)
+                    .setMessage(R.string.shortcut_capture_about)
+                    .setNegativeButton(R.string.cancel, null)
+                    .setPositiveButton(R.string.shortcut_capture_open, (d, w) -> {
+                        try {
+                            startActivity(new android.content.Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                        } catch (RuntimeException ignored) {
+                        }
+                    })
+                    .show();
         });
         pointerSpeedButton = barButton(R.string.pointer_speed, R.drawable.ic_menu_mouse, this::showPointerSpeed);
         matchCapture();
@@ -1266,6 +1292,7 @@ abstract class PanelActivity extends Activity implements Link.Listener {
         if (on && externalKeys != null) externalKeys.release();
         if (on) showMore(false);
         bar.setVisibility(on ? View.VISIBLE : View.GONE);
+        ShortcutCaptureService.setActive(this, link(), !on && hasWindowFocus() && link() != null);
         refreshMouseDock();  // it would lie on the bar
         matchCapture();
         if (on) handle.setAlpha(1);

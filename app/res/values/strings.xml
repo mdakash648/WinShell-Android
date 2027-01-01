@@ -401,4 +401,9 @@
 
     <string name="bar_capture_mouse">Capture mouse</string>
     <string name="mouse_capture_on">The mouse is captured by Windows. Open the PocketNT menu with a touch or the taskbar menu button to change the setting.</string>
+    <string name="bar_shortcut_capture">Capture Win / Alt+Tab shortcuts</string>
+    <string name="shortcut_capture_name">WinShell Keyboard Shortcuts</string>
+    <string name="shortcut_capture_desc">Sends physical keyboard Win, Win+D, Win+Tab, Alt+Tab, and lock keys straight to Windows while WinShell is open and focused.</string>
+    <string name="shortcut_capture_about">Android 10-16 blocks Win, Win+Tab, Win+D, and Alt+Tab from reaching apps directly. Enable \"WinShell Keyboard Shortcuts\" in Accessibility settings so physical keyboard shortcuts go straight to Windows while this app is on screen.</string>
+    <string name="shortcut_capture_open">Open Accessibility</string>
 </resources>

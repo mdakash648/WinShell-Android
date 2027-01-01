@@ -533,6 +533,7 @@ public final class MainActivity extends PanelActivity {
         // What is on the display already does not come again by itself.
         if (session.link().frame() != null) panel.show(session.link().frame());
         if (hasWindowFocus()) session.link().focus();
+        ShortcutCaptureService.setActive(this, session.link(), hasWindowFocus() && (bar == null || bar.getVisibility() != View.VISIBLE));
         if (program != null) session.link().start(program);
         session.external().checkAutoConnect();
         askForNotifications();

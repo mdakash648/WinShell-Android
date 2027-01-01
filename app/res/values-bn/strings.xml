@@ -369,4 +369,9 @@
     <string name="pointer_speed_reset" formatted="false">100%-এ ফিরিয়ে আনুন</string>
     <string name="bar_capture_mouse">মাউস ক্যাপচার করুন</string>
     <string name="mouse_capture_on">মাউস Windows দ্বারা ক্যাপচার করা হয়েছে। সেটিং বদলাতে স্পর্শ করে বা টাস্কবারের মেনু বোতাম দিয়ে PocketNT মেনু খুলুন।</string>
+    <string name="bar_shortcut_capture">Win / Alt+Tab শর্টকাট ক্যাপচার</string>
+    <string name="shortcut_capture_name">WinShell Keyboard Shortcuts</string>
+    <string name="shortcut_capture_desc">WinShell খোলা ও ফোকাসে থাকা অবস্থায় ফিজিক্যাল কিবোর্ডের Win, Win+D, Win+Tab, Alt+Tab এবং Caps/Num/Scroll Lock কী সরাসরি Windows-এ পাঠায়।</string>
+    <string name="shortcut_capture_about">Android 10-16 নিজেই Win, Win+Tab, Win+D এবং Alt+Tab শর্টকাটগুলো অ্যাপে আসার আগেই ধরে ফেলে। Accessibility সেটিংসে \"WinShell Keyboard Shortcuts\" চালু করলে এই অ্যাপ চালু থাকা অবস্থায় ফিজিক্যাল কিবোর্ডের সব শর্টকাট সরাসরি Windows-এ যাবে।</string>
+    <string name="shortcut_capture_open">Accessibility খুলুন</string>
 </resources>
