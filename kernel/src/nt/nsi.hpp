@@ -14,6 +14,7 @@ namespace pn {
 // it. The first call only looks.
 void network_changed(u64 network);
 u32 networks_seen();  // counts the changes; the requests of this program are tried again at each (retry_io)
+u32 android_netid();  // Android's active network id (handle >> 32), or 0 if unknown
 
 NTSTATUS nsi_ioctl(u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u64& info);
 
@@ -43,8 +44,10 @@ struct Interface {
         u8 prefix;
     };
     std::vector<Address> addresses;
-    bool gateway = false;       // the default route goes here
+    bool gateway = false;       // the IPv4 default route goes here
     u32 gateway4 = 0;           // 0 with `gateway`: unknown
+    bool gateway6 = false;      // the IPv6 default route goes here
+    u8 gateway6_addr[16] = {};  // zeros with `gateway6`: unknown or on-link
     u64 luid() const { return static_cast<u64>(type) << 48 | static_cast<u64>(index) << 24; }
 };
 std::vector<Interface> interfaces();

@@ -19,10 +19,12 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include <string_view>
 #include <thread>
 
 #include "../boot.hpp"
 #include "../log.hpp"
+#include "../registry.hpp"
 #include "../vm.hpp"
 #include "../win32k/window.hpp"
 #include "afd.hpp"
@@ -33,9 +35,10 @@ namespace pn {
 namespace {
 
 // The gateway of the default route, where the host lets one ask (an app may not).
-void find_gateway(std::vector<Interface>& all) {
+void find_gateway_v4(std::vector<Interface>& all) {
     // Which interface traffic to the outside uses: connecting a UDP socket sends nothing.
     int s = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (s < 0) return;
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_port = htons(53);
@@ -51,6 +54,7 @@ void find_gateway(std::vector<Interface>& all) {
             if (x.a.sin6_family == AF_INET && reinterpret_cast<sockaddr_in&>(x.a).sin_addr.s_addr == a.sin_addr.s_addr) out = &i;
     if (!out) return;
     out->gateway = true;
+    out->up = true;
     int nl = ::socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
     if (nl < 0) return;
     struct {
@@ -71,23 +75,89 @@ void find_gateway(std::vector<Interface>& all) {
     req.h.nlmsg_len = NLMSG_ALIGN(req.h.nlmsg_len) + RTA_LENGTH(4);
     timeval tv{0, 200000};
     setsockopt(nl, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    char buf[4096];
+    alignas(nlmsghdr) char buf[4096];
     if (::send(nl, &req, req.h.nlmsg_len, 0) > 0) {
         ssize_t n = ::recv(nl, buf, sizeof buf, 0);
         auto* h = reinterpret_cast<nlmsghdr*>(buf);
         if (n > 0 && h->nlmsg_type == RTM_NEWROUTE) {
             int left = static_cast<int>(RTM_PAYLOAD(h));
             for (rtattr* t = RTM_RTA(NLMSG_DATA(h)); RTA_OK(t, left); t = RTA_NEXT(t, left))
-                if (t->rta_type == RTA_GATEWAY) std::memcpy(&out->gateway4, RTA_DATA(t), 4);
+                if (t->rta_type == RTA_GATEWAY && RTA_PAYLOAD(t) >= 4) std::memcpy(&out->gateway4, RTA_DATA(t), 4);
         }
     }
     ::close(nl);
 }
 
+void find_gateway_v6(std::vector<Interface>& all) {
+    int s = ::socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (s < 0) return;
+    sockaddr_in6 a{};
+    a.sin6_family = AF_INET6;
+    a.sin6_port = htons(53);
+    if (inet_pton(AF_INET6, "2001:4860:4860::8888", &a.sin6_addr) != 1) {
+        ::close(s);
+        return;
+    }
+    const in6_addr dst = a.sin6_addr;
+    socklen_t len = sizeof a;
+    bool ok = ::connect(s, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0 &&
+              getsockname(s, reinterpret_cast<sockaddr*>(&a), &len) == 0;
+    ::close(s);
+    if (!ok) return;
+    Interface* out = nullptr;
+    for (auto& i : all)
+        for (auto& x : i.addresses)
+            if (x.a.sin6_family == AF_INET6 && std::memcmp(&x.a.sin6_addr, &a.sin6_addr, 16) == 0) out = &i;
+    if (!out) return;
+    out->gateway6 = true;
+    out->up = true;
+    int nl = ::socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    if (nl < 0) return;
+    struct {
+        nlmsghdr h;
+        rtmsg r;
+        char attrs[64];
+    } req{};
+    req.h.nlmsg_len = NLMSG_LENGTH(sizeof(rtmsg));
+    req.h.nlmsg_type = RTM_GETROUTE;
+    req.h.nlmsg_flags = NLM_F_REQUEST;
+    req.r.rtm_family = AF_INET6;
+    req.r.rtm_dst_len = 128;
+    auto* ra = reinterpret_cast<rtattr*>(reinterpret_cast<char*>(&req) + NLMSG_ALIGN(req.h.nlmsg_len));
+    ra->rta_type = RTA_DST;
+    ra->rta_len = RTA_LENGTH(16);
+    std::memcpy(RTA_DATA(ra), &dst, 16);
+    req.h.nlmsg_len = NLMSG_ALIGN(req.h.nlmsg_len) + RTA_LENGTH(16);
+    timeval tv{0, 200000};
+    setsockopt(nl, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    alignas(nlmsghdr) char buf[4096];
+    if (::send(nl, &req, req.h.nlmsg_len, 0) > 0) {
+        ssize_t n = ::recv(nl, buf, sizeof buf, 0);
+        auto* h = reinterpret_cast<nlmsghdr*>(buf);
+        if (n > 0 && h->nlmsg_type == RTM_NEWROUTE) {
+            int left = static_cast<int>(RTM_PAYLOAD(h));
+            for (rtattr* t = RTM_RTA(NLMSG_DATA(h)); RTA_OK(t, left); t = RTA_NEXT(t, left))
+                if (t->rta_type == RTA_GATEWAY && RTA_PAYLOAD(t) >= 16) std::memcpy(out->gateway6_addr, RTA_DATA(t), 16);
+        }
+    }
+    ::close(nl);
+}
+
+void find_gateway(std::vector<Interface>& all) {
+    find_gateway_v4(all);
+    find_gateway_v6(all);
+}
+
+bool is_cellular_name(std::string_view n) {
+    return n.starts_with("rmnet") || n.starts_with("ccmni") || n.starts_with("seth_lte") ||
+           n.starts_with("wwan") || n.starts_with("pdp") || n.starts_with("clat");
+}
+
 // What went through an interface, as Android's kernel counted it: all that the phone sent and received, as it is the phone's network
 // that Windows uses. An app cannot read /proc/net/dev or list the links, but it may ask for the counters of one. Zeros where not.
-rtnl_link_stats64 traffic(u32 index) {
+rtnl_link_stats64 traffic(u32 index, bool& ok) {
     rtnl_link_stats64 all{};
+    ok = false;
     int nl = ::socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
     if (nl < 0) return all;
     struct {
@@ -106,6 +176,7 @@ rtnl_link_stats64 traffic(u32 index) {
         ssize_t n = ::recv(nl, buf, sizeof buf, 0);
         auto* h = reinterpret_cast<nlmsghdr*>(buf);
         if (n > 0 && h->nlmsg_type == RTM_NEWSTATS) {
+            ok = true;
             int left = static_cast<int>(NLMSG_PAYLOAD(h, sizeof(if_stats_msg)));
             auto* t = reinterpret_cast<rtattr*>(static_cast<char*>(NLMSG_DATA(h)) + NLMSG_ALIGN(sizeof(if_stats_msg)));
             for (; RTA_OK(t, left); t = RTA_NEXT(t, left))
@@ -156,11 +227,13 @@ std::vector<Interface> interfaces() {
             n.name = i->ifa_name;
             n.index = if_nametoindex(i->ifa_name);
             n.up = i->ifa_flags & IFF_RUNNING;
-            n.type = i->ifa_flags & IFF_LOOPBACK ? 24 : n.name.starts_with("wlan") ? 71 : n.name.starts_with("rmnet") ? 243
+            std::string_view base = n.name;
+            if (base.starts_with("v4-")) base.remove_prefix(3);  // 464XLAT interface (e.g. v4-rmnet_data0)
+            n.type = i->ifa_flags & IFF_LOOPBACK ? 24 : base.starts_with("wlan") ? 71 : is_cellular_name(base) ? 243
                      : n.name.starts_with("tun") ? 53 : 6;
             ifreq r{};
             std::strncpy(r.ifr_name, i->ifa_name, IFNAMSIZ - 1);
-            if (ioctl(s, SIOCGIFMTU, &r) == 0) n.mtu = static_cast<u32>(r.ifr_mtu);
+            if (s >= 0 && ioctl(s, SIOCGIFMTU, &r) == 0) n.mtu = static_cast<u32>(r.ifr_mtu);
             // {504E5400-0000-4000-8000-<index>}: the same every time
             u8 g[16] = {0x00, 0x54, 0x4E, 0x50, 0, 0, 0, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 0};
             g[14] = static_cast<u8>(n.index >> 8), g[15] = static_cast<u8>(n.index);
@@ -241,7 +314,16 @@ void interface_row(const Interface& i, Row& r) {
     put(dy, 32, speed);
     // The counters. wininet takes an interface that no packet ever went through for one without a network, and programs that ask it
     // whether they are online then do not even try. Linux does not tell a broadcast from other packets, nor the bytes of each kind.
-    const rtnl_link_stats64 t = traffic(i.index);
+    bool stats_ok = false;
+    rtnl_link_stats64 t = traffic(i.index, stats_ok);
+    if ((i.gateway || i.gateway6) && (!stats_ok || (t.rx_packets == 0 && t.tx_packets == 0))) {
+        // SELinux on newer Android may deny RTM_GETSTATS, and hardware-offloaded cellular links (e.g. rmnet/IPA)
+        // can report zero counters even while online.
+        t.rx_packets = std::max<u64>(t.rx_packets, 1);
+        t.tx_packets = std::max<u64>(t.tx_packets, 1);
+        t.rx_bytes = std::max<u64>(t.rx_bytes, 1);
+        t.tx_bytes = std::max<u64>(t.tx_bytes, 1);
+    }
     const u64 many = std::min<u64>(t.multicast, t.rx_packets);
     put<u64>(dy, 0x40, t.rx_dropped);
     put<u64>(dy, 0x48, t.rx_errors);
@@ -421,7 +503,7 @@ bool table_rows(u32 module, u32 table, std::vector<Row>& rows) {
                 r.part[3].resize(0x20);
                 put<u32>(r.part[1], 0x00, 1);
                 put<u8>(r.part[1], 0x02, 1);  // the metric is automatic
-                put<u32>(r.part[1], 0x1C, i.type == 24 ? 75 : i.gateway ? 25 : 50);  // metric
+                put<u32>(r.part[1], 0x1C, i.type == 24 ? 75 : (v6 ? i.gateway6 : i.gateway) ? 25 : 50);  // metric
                 put<u32>(r.part[1], 0x20, 30000);                                      // reachable for, ms
                 put<u32>(r.part[1], 0x24, 1000);
                 // The zone it is in of each scope: interface, link and subnet have the interface's number, wider ones are all one.
@@ -449,7 +531,11 @@ bool table_rows(u32 module, u32 table, std::vector<Row>& rows) {
                 u8 none[16] = {};
                 if (!v6 && i.gateway) {
                     Row r;
-                    route_row(i, v6, none, 0, &i.gateway4, r);
+                    route_row(i, false, none, 0, &i.gateway4, r);
+                    rows.push_back(std::move(r));
+                } else if (v6 && i.gateway6) {
+                    Row r;
+                    route_row(i, true, none, 0, i.gateway6_addr, r);
                     rows.push_back(std::move(r));
                 }
                 for (auto& a : i.addresses) {
@@ -503,12 +589,20 @@ bool best_route(bool v6, u64 key, u32 key_size, Row& out) {
     d.resize(v6 ? 0x98 : 0x68);
     for (auto& i : interfaces()) {
         if (i.luid() != luid) continue;
-        put<u32>(d, v6 ? 0x80 : 0x5C, v6 ? 0 : i.index);
+        const Interface::Address* chosen = nullptr;
         for (auto& a : i.addresses) {
             if ((a.a.sin6_family == AF_INET6) != v6) continue;
-            put_bytes(d, v6 ? 0x84 : 0x60, v6 ? reinterpret_cast<const void*>(&a.a.sin6_addr)
-                                              : reinterpret_cast<const void*>(&reinterpret_cast<const sockaddr_in&>(a.a).sin_addr), n);
-            break;
+            if (!chosen) chosen = &a;
+            if (!v6 || !IN6_IS_ADDR_LINKLOCAL(&a.a.sin6_addr)) {
+                chosen = &a;
+                break;
+            }
+        }
+        const u32 scope = v6 && chosen && IN6_IS_ADDR_LINKLOCAL(&chosen->a.sin6_addr) ? i.index : v6 ? 0 : i.index;
+        put<u32>(d, v6 ? 0x80 : 0x5C, scope);
+        if (chosen) {
+            put_bytes(d, v6 ? 0x84 : 0x60, v6 ? reinterpret_cast<const void*>(&chosen->a.sin6_addr)
+                                              : reinterpret_cast<const void*>(&reinterpret_cast<const sockaddr_in&>(chosen->a).sin_addr), n);
         }
     }
     return true;
@@ -650,7 +744,12 @@ constexpr u32 kTold[] = {7, 10, 16};  // IP's interfaces, addresses and routes
 
 }  // namespace
 
+u32 android_netid() {
+    return win32k::display().android_netid.load(std::memory_order_acquire);
+}
+
 void network_changed(u64 network) {
+    win32k::display().android_netid.store(network ? static_cast<u32>(network >> 32) : 0, std::memory_order_release);
     using Keys = std::vector<std::string>;
     static std::mutex one;
     static bool looked;
@@ -669,6 +768,8 @@ void network_changed(u64 network) {
             std::sort(now[t][v6].begin(), now[t][v6].end());
             same &= now[t][v6] == before[t][v6];
         }
+    const auto all_ifaces = interfaces();
+    if (!same || other || first) reg_network_interfaces(all_ifaces);
     // Another Wi-Fi may well give the same address: then everything has gone and come.
     const bool all = same && other;
     int told = 0;
@@ -687,10 +788,11 @@ void network_changed(u64 network) {
         }
     if (same && !other && !first) return;
     // For the logs that people send: what there is, without an address.
-    for (const Interface& i : interfaces()) {
+    for (const Interface& i : all_ifaces) {
         const auto six = std::count_if(i.addresses.begin(), i.addresses.end(), [](auto& a) { return a.a.sin6_family == AF_INET6; });
-        PN_INFO("[nsi] %s is %u, type %u, %s, %d and %d addresses%s", i.name.c_str(), i.index, i.type, i.up ? "up" : "down",
-                static_cast<int>(i.addresses.size()) - static_cast<int>(six), static_cast<int>(six), i.gateway ? ", the way out" : "");
+        PN_INFO("[nsi] %s is %u, type %u, %s, %d and %d addresses%s%s", i.name.c_str(), i.index, i.type, i.up ? "up" : "down",
+                static_cast<int>(i.addresses.size()) - static_cast<int>(six), static_cast<int>(six), i.gateway ? ", v4 out" : "",
+                i.gateway6 ? ", v6 out" : "");
     }
     if (first) return;
     PN_INFO("[nsi] the phone has another network: told of %d rows", told);

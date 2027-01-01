@@ -1305,6 +1305,25 @@ void reg_devices_changed(const std::vector<ListedDevice>& before) {
         if (const auto k = listed(before, d) ? nullptr : at(u"Control\\Class\\" + d.cls)) add_devices(*k);
 }
 
+void reg_network_interfaces(const std::vector<Interface>& all) {
+    RegistryLock lk;
+    for (const auto& i : all) {
+        if (i.type == 24) continue;
+        for (const char16_t* stack : {u"Tcpip", u"Tcpip6"}) {
+            const std::u16string path =
+                std::u16string(u"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Services\\") + stack +
+                u"\\Parameters\\Interfaces\\" + i.guid;
+            std::shared_ptr<RegNode> nic;
+            bool created = false;
+            if (!nt_success(reg_create(path, reg::OPTION_VOLATILE, {}, nic, created)) || !nic) continue;
+            if (!stack[5]) {
+                set_dword(*nic, u"EnableDHCP", 0);
+                set_sz(*nic, u"NameServer", u"192.0.2.53");
+            }
+        }
+    }
+}
+
 static void load_hive(RegNode& n);
 
 void reg_load(RegNode& n) {

@@ -9,6 +9,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstring>
 
 #include "../linux.hpp"
@@ -41,7 +42,9 @@ void put_name(std::string& s, const std::string& name) {
 
 // Hands the packet to Android's resolver as it is: "resnsend <network> <flags> <base64>" on its
 // socket, answered by a code (or -errno) and the reply's length, both big-endian, and the reply.
-bool ask_android(const std::string& packet, std::string& reply) {
+bool ask_android(const std::string& packet, std::string& reply, u32 netid, bool& timed_out) {
+    reply.clear();
+    timed_out = false;
     int s = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (s < 0) return false;
     timeval limit{15, 0};
@@ -49,7 +52,7 @@ bool ask_android(const std::string& packet, std::string& reply) {
     sockaddr_un to{};
     to.sun_family = AF_UNIX;
     std::strcpy(to.sun_path, "/dev/socket/dnsproxyd");
-    std::string line = "resnsend 0 0 ";
+    std::string line = "resnsend " + std::to_string(netid) + " 0 ";
     static const char kDigits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     for (size_t i = 0; i < packet.size(); i += 3) {
         u32 v = 0;
@@ -60,7 +63,10 @@ bool ask_android(const std::string& packet, std::string& reply) {
     auto read_all = [&](void* at, size_t n) {
         for (size_t got = 0; got < n;) {
             ssize_t k = ::recv(s, static_cast<char*>(at) + got, n - got, 0);
-            if (k <= 0 && !(k < 0 && errno == EINTR)) return false;
+            if (k <= 0 && !(k < 0 && errno == EINTR)) {
+                if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) timed_out = true;
+                return false;
+            }
             if (k > 0) got += static_cast<size_t>(k);
         }
         return true;
@@ -73,6 +79,7 @@ bool ask_android(const std::string& packet, std::string& reply) {
         reply.resize(size);
         ok = read_all(reply.data(), size);
         if (ok) reply.replace(0, 2, packet, 0, 2);
+        else reply.clear();
     }
     ::close(s);
     return ok;
@@ -95,7 +102,23 @@ void* answer(void* arg) {
         size_t end = at + 5;
         std::string whole;
         if (on_linux()) whole = linux_ask_dns(p);
-        if (!whole.empty() || ask_android(p, whole)) {
+        if (whole.empty()) {
+            auto bad_rcode = [](const std::string& r) {
+                if (r.size() < 12) return true;
+                const u8 rcode = static_cast<u8>(r[3]) & 15;
+                return rcode == 2 || rcode == 5;  // SERVFAIL, REFUSED
+            };
+            bool timed_out = false;
+            std::string candidate;
+            if (ask_android(p, candidate, 0, timed_out) && !bad_rcode(candidate)) {
+                whole = std::move(candidate);
+            } else if (!timed_out) {
+                const u32 netid = android_netid();
+                if (netid != 0 && ask_android(p, candidate, netid, timed_out) && !bad_rcode(candidate))
+                    whole = std::move(candidate);
+            }
+        }
+        if (!whole.empty()) {
             PN_INFO("[net] name %s type %u: %zu bytes, code %u", name.c_str(), type, whole.size(), static_cast<u8>(whole[3]) & 15);
             sendto(q->sock, whole.data(), whole.size(), 0, reinterpret_cast<sockaddr*>(&q->from), sizeof q->from);
             delete q;

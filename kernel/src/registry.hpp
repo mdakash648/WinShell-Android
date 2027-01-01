@@ -99,6 +99,8 @@ NTSTATUS reg_delete_value(RegNode& n, const std::u16string& name);
 
 // Other devices than before (nt/devices.cpp): their keys change, where they were read already.
 void reg_devices_changed(const std::vector<struct ListedDevice>& before);
+// Network interfaces that came up after boot (nt/nsi.cpp): give them the virtual name server.
+void reg_network_interfaces(const std::vector<struct Interface>& all);
 
 // A key that somebody wants to hear about (nt/keywatch.cpp).
 struct RegWatch {

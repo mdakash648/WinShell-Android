@@ -624,6 +624,7 @@ struct Display {
     std::atomic<u32> theme{0};     // the visual style: 1 wanted, 2 being loaded, 3 done
     std::atomic<u32> ending{0};    // the session: 1 shut down, 2 restart
     std::atomic<u32> networks{0};  // counts up when the phone has another network; a futex (nt/nsi.cpp)
+    std::atomic<u32> android_netid{0};  // Android's active network id (handle >> 32) for dnsproxyd (nt/nsi.cpp, nt/dns.cpp)
     std::atomic<u32> battery{0};  // percentage, then present, online, charging, discharging in bits 8..11
     std::atomic<u32> hw_seq{0};       // bumped when Android sends an 'H' hardware state line
     std::atomic<u32> hw_flags{0};     // bit0=ready, bit1=wifi_on, bit2=wifi_connected, bit3=bt_on, bit4=bt_connected, bit5=muted
