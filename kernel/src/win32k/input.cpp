@@ -454,13 +454,13 @@ void key(u8 vk, bool down, bool extended = false, char16_t types = 0, bool injec
         in.lang_pending = 0;
     }
     bool is_win = vk == 0x5B || vk == 0x5C;
-    if (is_win && down) in.win_alone = !(mods & 7);
-    else if (!is_win) in.win_alone = false;
+    if (is_win && down && !was_down) in.win_alone = !(mods & 7);
+    else if (!is_win && down) in.win_alone = false;
     const bool win_tap = is_win && !down && in.win_alone;
     const u32 ll_owner = ll_key_hook_owner();
     if (!ll_owner && system_key(vk, down, mods, win_tap)) return;
-    if (is_alt && down) in.alt_alone = !(mods & 3) && vk != 0xA5;  // the right Alt is AltGr, not a menu key
-    else if (!is_alt) in.alt_alone = false;
+    if (is_alt && down && !was_down) in.alt_alone = !(mods & 3) && vk != 0xA5;  // the right Alt is AltGr, not a menu key
+    else if (!is_alt && down) in.alt_alone = false;
     Window* tgt = keyboard_target();
     const u32 layout = thread_layout(tgt ? tgt->tid : 0);
     const bool altgr = alt && !ctrl && (in.keys[0xA5] & 0x80) &&

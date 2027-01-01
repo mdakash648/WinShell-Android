@@ -46,6 +46,8 @@ final class HardwareBridge {
     static final int FLAG_BT_ON = 1 << 3;
     static final int FLAG_BT_CONNECTED = 1 << 4;
     static final int FLAG_MUTED = 1 << 5;
+    static final int FLAG_MOBILE_CONNECTED = 1 << 6;
+    static final int FLAG_ETHERNET_CONNECTED = 1 << 7;
 
     private final Context app;
     private final Handler main;
@@ -61,8 +63,10 @@ final class HardwareBridge {
     };
 
     private ConnectivityManager.NetworkCallback wifiCallback;
+    private ConnectivityManager.NetworkCallback defaultNetCallback;
 
     private final ContentObserver brightnessObserver;
+    private final ContentObserver bluetoothObserver;
 
     HardwareBridge(Context app, Handler main) {
         this.app = app;
@@ -71,6 +75,12 @@ final class HardwareBridge {
             @Override
             public void onChange(boolean selfChange) {
                 lastBrightness = readSystemBrightness();
+                push();
+            }
+        };
+        this.bluetoothObserver = new ContentObserver(main) {
+            @Override
+            public void onChange(boolean selfChange) {
                 push();
             }
         };
@@ -117,6 +127,23 @@ final class HardwareBridge {
                             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                             .build();
                     cm.registerNetworkCallback(req, wifiCallback);
+                    defaultNetCallback = new ConnectivityManager.NetworkCallback() {
+                        @Override
+                        public void onAvailable(Network network) {
+                            main.post(HardwareBridge.this::push);
+                        }
+
+                        @Override
+                        public void onLost(Network network) {
+                            main.post(HardwareBridge.this::push);
+                        }
+
+                        @Override
+                        public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                            main.post(HardwareBridge.this::push);
+                        }
+                    };
+                    cm.registerDefaultNetworkCallback(defaultNetCallback);
                 }
             } catch (RuntimeException e) {
                 Log.w(Kernel.TAG, "hw wifi callback", e);
@@ -127,6 +154,13 @@ final class HardwareBridge {
                         false, brightnessObserver);
             } catch (RuntimeException e) {
                 Log.w(Kernel.TAG, "hw brightness observer", e);
+            }
+            try {
+                app.getContentResolver().registerContentObserver(
+                        Settings.Global.getUriFor(Settings.Global.BLUETOOTH_ON),
+                        false, bluetoothObserver);
+            } catch (RuntimeException e) {
+                Log.w(Kernel.TAG, "hw bluetooth observer", e);
             }
         }
         lastBrightness = readSystemBrightness();
@@ -144,11 +178,17 @@ final class HardwareBridge {
         try {
             ConnectivityManager cm = app.getSystemService(ConnectivityManager.class);
             if (cm != null && wifiCallback != null) cm.unregisterNetworkCallback(wifiCallback);
+            if (cm != null && defaultNetCallback != null) cm.unregisterNetworkCallback(defaultNetCallback);
         } catch (RuntimeException ignored) {
         }
         wifiCallback = null;
+        defaultNetCallback = null;
         try {
             app.getContentResolver().unregisterContentObserver(brightnessObserver);
+        } catch (RuntimeException ignored) {
+        }
+        try {
+            app.getContentResolver().unregisterContentObserver(bluetoothObserver);
         } catch (RuntimeException ignored) {
         }
     }
@@ -188,8 +228,13 @@ final class HardwareBridge {
 
         boolean wifiOn = isWifiEnabled();
         if (wifiOn) flags |= FLAG_WIFI_ON;
-        boolean wifiConn = isWifiConnected();
+        int transport = activeTransport();
+        boolean wifiConn = transport == NetworkCapabilities.TRANSPORT_WIFI;
+        boolean mobileConn = transport == NetworkCapabilities.TRANSPORT_CELLULAR;
+        boolean ethConn = transport == NetworkCapabilities.TRANSPORT_ETHERNET;
         if (wifiConn) flags |= FLAG_WIFI_CONNECTED;
+        if (mobileConn) flags |= FLAG_MOBILE_CONNECTED;
+        if (ethConn) flags |= FLAG_ETHERNET_CONNECTED;
 
         if (isBluetoothEnabled()) flags |= FLAG_BT_ON;
         if (isBluetoothConnected()) flags |= FLAG_BT_CONNECTED;
@@ -302,16 +347,33 @@ final class HardwareBridge {
         }
     }
 
-    private boolean isWifiConnected() {
+    /** Returns TRANSPORT_WIFI, TRANSPORT_CELLULAR, TRANSPORT_ETHERNET, or -1 if offline. */
+    private int activeTransport() {
         try {
             ConnectivityManager cm = app.getSystemService(ConnectivityManager.class);
-            if (cm == null) return false;
+            if (cm == null) return -1;
             Network active = cm.getActiveNetwork();
-            if (active == null) return false;
-            NetworkCapabilities caps = cm.getNetworkCapabilities(active);
-            return caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+            if (active != null) {
+                NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                if (caps != null) {
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return NetworkCapabilities.TRANSPORT_WIFI;
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return NetworkCapabilities.TRANSPORT_CELLULAR;
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return NetworkCapabilities.TRANSPORT_ETHERNET;
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                        for (Network net : cm.getAllNetworks()) {
+                            if (net.equals(active)) continue;
+                            NetworkCapabilities c = cm.getNetworkCapabilities(net);
+                            if (c == null || !c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue;
+                            if (c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return NetworkCapabilities.TRANSPORT_WIFI;
+                            if (c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return NetworkCapabilities.TRANSPORT_CELLULAR;
+                            if (c.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return NetworkCapabilities.TRANSPORT_ETHERNET;
+                        }
+                    }
+                }
+            }
+            return -1;
         } catch (RuntimeException e) {
-            return false;
+            return -1;
         }
     }
 
@@ -340,11 +402,17 @@ final class HardwareBridge {
 
     @SuppressLint("MissingPermission")
     private boolean isBluetoothEnabled() {
-        if (!hasBluetoothConnect()) return false;
+        // On Android 12-16, BluetoothAdapter.isEnabled() works without BLUETOOTH_CONNECT;
+        // fall back to Settings.Global.BLUETOOTH_ON if any OEM restricts the adapter call.
         try {
             BluetoothManager bm = app.getSystemService(BluetoothManager.class);
             BluetoothAdapter adapter = bm != null ? bm.getAdapter() : BluetoothAdapter.getDefaultAdapter();
-            return adapter != null && adapter.isEnabled();
+            if (adapter != null) return adapter.isEnabled();
+        } catch (RuntimeException e) {
+            Log.w(Kernel.TAG, "bt adapter isEnabled fallback", e);
+        }
+        try {
+            return Settings.Global.getInt(app.getContentResolver(), Settings.Global.BLUETOOTH_ON, 0) != 0;
         } catch (RuntimeException e) {
             return false;
         }

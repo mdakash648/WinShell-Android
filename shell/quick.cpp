@@ -26,6 +26,7 @@ enum class Hit { None, WifiTile, BtTile, StyleTile, BrightSlider, VolIcon, VolSl
 static Hit g_hover = Hit::None;
 
 static int g_width, g_height;
+static int g_wheel_bri = 0, g_wheel_vol = 0;
 
 static RECT tile_rect(int col) {
     const int pad = px(16), gap = px(10), top = px(16);
@@ -34,10 +35,12 @@ static RECT tile_rect(int col) {
     return {left, top, left + w, top + px(68)};
 }
 
+static RECT bright_row_rect() { return {px(12), px(96), g_width - px(12), px(140)}; }
 static RECT bright_icon_rect() { return {px(16), px(102), px(48), px(134)}; }
 static RECT bright_track_rect() { return {px(54), px(102), g_width - px(56), px(134)}; }
 static RECT bright_val_rect() { return {g_width - px(52), px(102), g_width - px(16), px(134)}; }
 
+static RECT vol_row_rect() { return {px(12), px(140), g_width - px(12), px(184)}; }
 static RECT vol_icon_rect() { return {px(16), px(146), px(48), px(178)}; }
 static RECT vol_track_rect() { return {px(54), px(146), g_width - px(56), px(178)}; }
 static RECT vol_val_rect() { return {g_width - px(52), px(146), g_width - px(16), px(178)}; }
@@ -85,6 +88,21 @@ void draw_battery_icon(Canvas &c, RECT box, const Battery &b, COLORREF color) {
     }
 }
 
+void draw_signal_icon(Canvas &c, RECT box, COLORREF color) {
+    // Crisp 4-bar rising mobile data signal icon that renders sharply at every DPI and font set.
+    const int bar_w = std::max(2, px(2));
+    const int gap = std::max(1, px(2));
+    const int total_w = 4 * bar_w + 3 * gap;
+    const int max_h = px(12);
+    const int left = (box.left + box.right - total_w) / 2;
+    const int bottom = (box.top + box.bottom + max_h) / 2;
+    for (int i = 0; i < 4; i++) {
+        const int bh = std::max(px(3), MulDiv(max_h, i + 1, 4));
+        const int x = left + i * (bar_w + gap);
+        c.round({x, bottom - bh, x + bar_w, bottom}, px(1), color);
+    }
+}
+
 const HardwareState &state() { return g_hw; }
 
 void set_hardware_state(const HardwareState &s) {
@@ -125,14 +143,16 @@ static int slider_value(const RECT &track, int x) {
     return std::clamp(MulDiv(x - left, 100, span), 0, 100);
 }
 
-static void draw_tile(Canvas &c, int col, wchar_t glyph, const wchar_t *title, const wchar_t *sub, bool active, Hit id) {
+static void draw_tile(Canvas &c, int col, wchar_t glyph, const wchar_t *title, const wchar_t *sub, bool active, Hit id, bool signal_icon = false) {
     const RECT r = tile_rect(col);
     const bool hover = (g_hover == id);
     COLORREF bg = active ? ui::kAccent : (hover ? ui::kActive : ui::kHover);
     COLORREF fg = active ? RGB(16, 16, 16) : ui::kText;
     COLORREF sub_fg = active ? RGB(24, 24, 24) : ui::kFaint;
     c.round(r, px(6), bg);
-    c.symbol(glyph, {r.left + px(4), r.top + px(6), r.right - px(4), r.top + px(32)}, fg, 16);
+    const RECT icon_box{r.left + px(4), r.top + px(6), r.right - px(4), r.top + px(32)};
+    if (signal_icon) draw_signal_icon(c, icon_box, fg);
+    else c.symbol(glyph, icon_box, fg, 16);
     c.text(title, {r.left + px(4), r.top + px(32), r.right - px(4), r.top + px(48)}, fg, ui::font(11, true), DT_CENTER);
     c.text(sub, {r.left + px(4), r.top + px(47), r.right - px(4), r.bottom - px(4)}, sub_fg, ui::font(10), DT_CENTER);
 }
@@ -168,13 +188,21 @@ static void draw() {
     Canvas c(g_width, g_height);
     c.fill({0, 0, g_width, g_height}, ui::kPanel);
 
-    const wchar_t *wifi_sub = g_hw.bridge_ready
-        ? (g_hw.wifi_connected && g_hw.wifi_name[0] ? g_hw.wifi_name : text_of(g_hw.wifi_on ? Text::On : Text::Off))
+    const bool net_mobile = !g_hw.wifi_connected && g_hw.mobile_connected;
+    const bool net_eth = !g_hw.wifi_connected && !g_hw.mobile_connected && g_hw.ethernet_connected;
+    const wchar_t *net_title = net_mobile ? text_of(Text::MobileData)
+        : net_eth ? text_of(Text::Ethernet) : text_of(Text::WiFi);
+    const wchar_t *net_sub = g_hw.wifi_connected
+        ? (g_hw.wifi_name[0] ? g_hw.wifi_name : text_of(Text::Connected))
+        : (net_mobile || net_eth) ? text_of(Text::Connected)
         : text_of(g_hw.wifi_on ? Text::On : Text::Off);
-    const wchar_t *bt_sub = text_of(g_hw.bt_on ? Text::On : Text::Off);
+    const bool net_active = g_hw.wifi_connected || net_mobile || net_eth || g_hw.wifi_on;
+    const wchar_t net_glyph = net_eth ? 0xE839 : (net_active ? 0xE701 : 0xEB55);
+    const wchar_t *bt_sub = g_hw.bt_connected ? text_of(Text::Connected)
+        : text_of(g_hw.bt_on ? Text::On : Text::Off);
     const wchar_t *style_sub = text_of(taskbar::icons_only() ? Text::IconsOnlyShort : Text::Labels);
 
-    draw_tile(c, 0, 0xE701, text_of(Text::WiFi), wifi_sub, g_hw.wifi_on, Hit::WifiTile);
+    draw_tile(c, 0, net_glyph, net_title, net_sub, net_active, Hit::WifiTile, net_mobile);
     draw_tile(c, 1, 0xE702, text_of(Text::Bluetooth), bt_sub, g_hw.bt_on, Hit::BtTile);
     draw_tile(c, 2, 0xE89F, text_of(Text::Labels), style_sub, taskbar::icons_only(), Hit::StyleTile);
 
@@ -226,8 +254,45 @@ void hide() {
     g_shown = false;
     g_drag = Drag::None;
     g_hover = Hit::None;
+    g_wheel_bri = 0;
+    g_wheel_vol = 0;
     ShowWindow(g_window, SW_HIDE);
     taskbar::changed();
+}
+
+static void step_brightness(int steps) {
+    if (!steps) return;
+    const int next = std::clamp(g_hw.brightness + steps * 5, 0, 100);
+    if (next == g_hw.brightness) return;
+    g_hw.brightness = next;
+    if (g_shown) draw();
+    send_slider(Drag::Brightness);
+    taskbar::changed();
+}
+
+static void step_volume(int steps) {
+    if (!steps) return;
+    const bool was_muted = g_hw.muted;
+    int base = g_hw.muted ? 0 : g_hw.volume;
+    const int next = std::clamp(base + steps * 5, 0, 100);
+    const bool now_muted = next == 0;
+    if (next == g_hw.volume && now_muted == was_muted) return;
+    g_hw.volume = next;
+    g_hw.muted = now_muted;
+    if (g_shown) draw();
+    if (g_hw.bridge_ready && was_muted != now_muted)
+        ui::to_android(L"mute", now_muted ? L"1" : L"0");
+    send_slider(Drag::Volume);
+    taskbar::changed();
+}
+
+void scroll_volume(int wheel_delta) {
+    g_wheel_vol += wheel_delta;
+    int steps = g_wheel_vol / WHEEL_DELTA;
+    if (steps != 0) {
+        g_wheel_vol -= steps * WHEEL_DELTA;
+        step_volume(steps);
+    }
 }
 
 bool shown() { return g_shown; }
@@ -259,6 +324,8 @@ bool poll_android() {
     s.bt_on = (wire.flags & (1u << 3)) != 0;
     s.bt_connected = (wire.flags & (1u << 4)) != 0;
     s.muted = (wire.flags & (1u << 5)) != 0;
+    s.mobile_connected = (wire.flags & (1u << 6)) != 0;
+    s.ethernet_connected = (wire.flags & (1u << 7)) != 0;
     s.volume = std::clamp(static_cast<int>(wire.volume), 0, 100);
     s.brightness = std::clamp(static_cast<int>(wire.brightness), 0, 100);
     wire.ssid[sizeof(wire.ssid) - 1] = 0;
@@ -379,6 +446,26 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                     break;
                 default:
                     break;
+            }
+            return 0;
+        }
+        case WM_MOUSEWHEEL: {
+            POINT sp{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(w, &sp);
+            const int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            const RECT bri_r = bright_row_rect();
+            const RECT vol_r = vol_row_rect();
+            if (PtInRect(&bri_r, sp)) {
+                g_wheel_vol = 0;
+                g_wheel_bri += delta;
+                const int steps = g_wheel_bri / WHEEL_DELTA;
+                if (steps != 0) {
+                    g_wheel_bri -= steps * WHEEL_DELTA;
+                    step_brightness(steps);
+                }
+            } else if (PtInRect(&vol_r, sp)) {
+                g_wheel_bri = 0;
+                scroll_volume(delta);
             }
             return 0;
         }

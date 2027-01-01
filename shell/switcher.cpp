@@ -119,10 +119,11 @@ void step(bool back) {
     if (!g_shown) {
         if (!show(true)) return;
         // From a program's window to the one before it; from the desktop to the first.
-        if (GetForegroundWindow() != g_all[0].window) g_selected = back ? 0 : -1;
+        if (g_all.size() > 1 && GetForegroundWindow() != g_all[0].window) g_selected = back ? 0 : -1;
         SetTimer(g_window, kWatch, 30, nullptr);
     }
     int n = static_cast<int>(g_all.size());
+    if (n <= 0) return hide();
     g_selected = (g_selected + (back ? n - 1 : 1)) % n;
     draw();
     ShowWindow(g_window, SW_SHOWNOACTIVATE);
@@ -169,7 +170,12 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == VK_RETURN || wp == VK_SPACE) return choose(g_selected), 0;
             if (wp == VK_LEFT) by = Canvas::from_right ? 1 : -1;
             if (wp == VK_RIGHT) by = Canvas::from_right ? -1 : 1;
-            if (wp == VK_TAB) by = 1;
+            if (wp == VK_TAB && n) {
+                const bool back = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                g_selected = (g_selected + (back ? n - 1 : 1)) % n;
+                draw();
+                return 0;
+            }
             if (wp == VK_UP) by = -g_columns;
             if (wp == VK_DOWN) by = g_columns;
             if (by && n) {

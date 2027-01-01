@@ -53,6 +53,7 @@ struct PutAway {
     bool gone;  // seen minimized since: a program that hangs does it later, or never
 };
 static std::vector<PutAway> g_put_away;  // by Show desktop, to come back
+static HWND g_put_away_active;           // window that had focus before Win+D
 static HANDLE g_ready;
 static UINT g_shell_hook;
 static int g_edge;  // left free at both sides
@@ -150,7 +151,7 @@ static void rebuild_items() {
 
 static int status_width() {
     const quick::Battery b = quick::battery();
-    return b.present ? px(106) : px(48);
+    return b.present ? px(108) : px(48);
 }
 
 static int button_width(int index, int label_each) {
@@ -412,11 +413,16 @@ static void look_again() {
     }
     const quick::Battery bat = quick::battery();
     const quick::HardwareState &hw = quick::state();
-    wsprintfW(text, L"\tbat=%d,%d,%d opt=%d,%d pins=%d qs=%d hw=%d,%d,%d,%d,%d,%d",
+    wsprintfW(text, L"\tbat=%d,%d,%d opt=%d,%d pins=%d qs=%d hw=%d,%d,%d,%d,%d,%d,%d,%d,%d",
               bat.present, bat.percent, bat.charging, g_icons_only, g_middle,
               static_cast<int>(g_pins.size()), quick::shown(),
-              hw.wifi_on, hw.wifi_connected, hw.bt_on, hw.muted, hw.volume, hw.brightness);
+              hw.wifi_on, hw.wifi_connected, hw.mobile_connected, hw.ethernet_connected,
+              hw.bt_on, hw.bt_connected, hw.muted, hw.volume, hw.brightness);
     now += text;
+    if (hw.wifi_name[0]) {
+        now += L'|';
+        now += hw.wifi_name;
+    }
     if (now == last) return;
     last = now;
     changed();
@@ -496,8 +502,18 @@ static void draw(HDC to) {
     const quick::HardwareState &hw = quick::state();
     const quick::Battery bat = quick::battery();
     int sx = status.left + px(4);
-    const wchar_t wifi_glyph = hw.wifi_on ? 0xE701 : 0xEB55;
-    c.symbol(wifi_glyph, {sx, 0, sx + px(18), all.bottom}, hw.wifi_on ? ui::kText : ui::kFaint, 12);
+    const RECT net_box{sx, 0, sx + px(18), all.bottom};
+    if (hw.wifi_connected) {
+        c.symbol(0xE701, net_box, ui::kText, 12);
+    } else if (hw.mobile_connected) {
+        quick::draw_signal_icon(c, net_box, ui::kText);
+    } else if (hw.ethernet_connected) {
+        c.symbol(0xE839, net_box, ui::kText, 12);
+    } else if (hw.wifi_on) {
+        c.symbol(0xE701, net_box, ui::kFaint, 12);
+    } else {
+        c.symbol(0xEB55, net_box, ui::kFaint, 12);
+    }
     sx += px(20);
     const wchar_t vol_glyph = (hw.muted || hw.volume == 0) ? 0xE74F : 0xE767;
     c.symbol(vol_glyph, {sx, 0, sx + px(18), all.bottom}, hw.muted ? ui::kFaint : ui::kText, 12);
@@ -545,12 +561,24 @@ static void show_tip_here() {
         case Part::Overflow: lstrcpynW(text, ui::word(ui::Word::HiddenIcons), 128); break;
         case Part::Tray: lstrcpynW(text, tray::tip(g_hover.index), 128); break;
         case Part::Status: {
+            const quick::HardwareState &hw = quick::state();
             const quick::Battery b = quick::battery();
-            if (b.present) {
-                if (b.charging) wsprintfW(text, L"%s: %d%% (%s)", text_of(Text::Battery), b.percent, text_of(Text::Charging));
-                else wsprintfW(text, L"%s: %d%%", text_of(Text::Battery), b.percent);
+            wchar_t net[80] = L"";
+            if (hw.wifi_connected) {
+                if (hw.wifi_name[0]) wsprintfW(net, L"%s: %s", text_of(Text::WiFi), hw.wifi_name);
+                else lstrcpynW(net, text_of(Text::WiFi), 80);
+            } else if (hw.mobile_connected) {
+                lstrcpynW(net, text_of(Text::MobileData), 80);
+            } else if (hw.ethernet_connected) {
+                lstrcpynW(net, text_of(Text::Ethernet), 80);
             } else {
-                lstrcpynW(text, text_of(Text::QuickSettings), 128);
+                lstrcpynW(net, text_of(Text::Offline), 80);
+            }
+            if (b.present) {
+                if (b.charging) wsprintfW(text, L"%s · %s: %d%% (%s)", net, text_of(Text::Battery), b.percent, text_of(Text::Charging));
+                else wsprintfW(text, L"%s · %s: %d%%", net, text_of(Text::Battery), b.percent);
+            } else {
+                lstrcpynW(text, net, 128);
             }
             break;
         }
@@ -619,14 +647,52 @@ static void show_desktop() {
     for (const Button &b : g_buttons)
         if (!IsIconic(b.window) && !asked(b.window)) open.push_back({b.window, false});
     if (!open.empty()) {
+        g_put_away_active = g_active;
         for (const PutAway &p : open) ShowWindowAsync(p.window, SW_SHOWMINNOACTIVE);  // each at its own time: none may bring the next one to the front
         g_put_away = open;
         g_active = nullptr;
         if (g_desktop) SetForegroundWindow(g_desktop);
     } else {
-        for (const PutAway &p : g_put_away)
-            if (IsIconic(p.window) || !p.gone) ShowWindowAsync(p.window, SW_RESTORE);
+        HWND focus_back = nullptr;
+        for (const PutAway &p : g_put_away) {
+            if (!IsWindow(p.window)) continue;
+            if (IsIconic(p.window) || !p.gone) {
+                ShowWindowAsync(p.window, SW_RESTORE);
+                if (p.window == g_put_away_active) focus_back = p.window;
+                else if (!focus_back) focus_back = p.window;
+            }
+        }
         g_put_away.clear();
+        g_put_away_active = nullptr;
+        if (focus_back) {
+            SetForegroundWindow(GetLastActivePopup(focus_back));
+            g_active = focus_back;
+        }
+    }
+    changed();
+}
+
+static void minimize_all() {
+    refresh();
+    for (const Button &b : g_buttons)
+        if (!IsIconic(b.window)) ShowWindowAsync(b.window, SW_SHOWMINNOACTIVE);
+    g_active = nullptr;
+    if (g_desktop) SetForegroundWindow(g_desktop);
+    changed();
+}
+
+static void restore_minimized() {
+    refresh();
+    HWND focus_back = nullptr;
+    for (const Button &b : g_buttons) {
+        if (IsIconic(b.window)) {
+            ShowWindowAsync(b.window, SW_RESTORE);
+            focus_back = b.window;
+        }
+    }
+    if (focus_back) {
+        SetForegroundWindow(GetLastActivePopup(focus_back));
+        g_active = focus_back;
     }
     changed();
 }
@@ -746,32 +812,52 @@ static void menu(POINT at) {
 struct Key { UINT modifiers, vk; };
 static const Key kKeys[] = {
     {MOD_ALT, VK_TAB}, {MOD_ALT | MOD_SHIFT, VK_TAB}, {MOD_WIN, VK_TAB}, {MOD_WIN, 'E'}, {MOD_WIN, 'R'}, {MOD_WIN, 'D'},
-    {MOD_WIN, 'M'}, {MOD_WIN, 'S'}, {MOD_WIN, 'N'}, {MOD_WIN, VK_LEFT}, {MOD_WIN, VK_RIGHT}, {MOD_WIN, VK_UP},
-    {MOD_WIN, VK_DOWN}, {MOD_CONTROL | MOD_SHIFT, VK_ESCAPE},
+    {MOD_WIN, 'M'}, {MOD_WIN | MOD_SHIFT, 'M'}, {MOD_WIN, 'S'}, {MOD_WIN, 'N'}, {MOD_WIN, 'A'}, {MOD_WIN, 'I'},
+    {MOD_WIN, 'K'}, {MOD_WIN, 'X'}, {MOD_WIN, VK_LEFT}, {MOD_WIN, VK_RIGHT}, {MOD_WIN, VK_UP}, {MOD_WIN, VK_DOWN},
+    {MOD_CONTROL | MOD_SHIFT, VK_ESCAPE},
 };
 
 static void key(const Key &k) {
-    if (k.vk == VK_TAB) return k.modifiers & MOD_WIN ? switcher::toggle() : switcher::step(k.modifiers & MOD_SHIFT);
+    if (k.vk == VK_TAB) {
+        quick::hide();
+        start::hide();
+        return k.modifiers & MOD_WIN ? switcher::toggle() : switcher::step(k.modifiers & MOD_SHIFT);
+    }
     switch (k.vk) {
-        case 'E': explorer(); break;
-        case 'R': ui::run_dialog(g_window); break;
-        case 'D':
-        case 'M': show_desktop(); break;
-        case 'S': start::toggle(); break;
-        case 'N': tray::toggle_list(); break;
-        case VK_ESCAPE: ui::open(L"taskmgr.exe"); break;
+        case 'E': quick::hide(); start::hide(); explorer(); break;
+        case 'R': quick::hide(); start::hide(); ui::run_dialog(g_window); break;
+        case 'D': quick::hide(); start::hide(); show_desktop(); break;
+        case 'M':
+            quick::hide();
+            start::hide();
+            if (k.modifiers & MOD_SHIFT) restore_minimized();
+            else minimize_all();
+            break;
+        case 'S': quick::hide(); start::toggle(); break;
+        case 'N': quick::hide(); start::hide(); tray::toggle_list(); break;
+        case 'A': start::hide(); quick::toggle(); break;
+        case 'I': quick::hide(); start::hide(); ui::to_android(L"menu", L""); break;
+        case 'K': quick::hide(); start::hide(); ui::to_android(L"bluetooth_panel", L""); break;
+        case 'X': {
+            quick::hide();
+            start::hide();
+            const RECT r = on_screen({Part::Start});
+            menu({r.left, r.top});
+            break;
+        }
+        case VK_ESCAPE: quick::hide(); start::hide(); ui::open(L"taskmgr.exe"); break;
         default: snap(k.vk);
     }
 }
 
 static void click(Place p, POINT at) {
     switch (p.part) {
-        case Part::Start: start::toggle(); break;
-        case Part::Tasks: switcher::toggle(); break;
-        case Part::Menu: ui::to_android(L"menu", L""); break;
-        case Part::Desktop: show_desktop(); break;
+        case Part::Start: quick::hide(); start::toggle(); break;
+        case Part::Tasks: quick::hide(); start::hide(); switcher::toggle(); break;
+        case Part::Menu: quick::hide(); start::hide(); ui::to_android(L"menu", L""); break;
+        case Part::Desktop: quick::hide(); start::hide(); show_desktop(); break;
         case Part::Status:
-        case Part::Clock: quick::toggle(); break;
+        case Part::Clock: start::hide(); quick::toggle(); break;
         case Part::Overflow: {
             const RECT r = rect_of(p);
             tray::toggle_overflow((r.left + r.right) / 2);
@@ -845,6 +931,7 @@ static void close_popup() {
 static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == g_shell_hook && msg) {
         if (wp == HSHELL_TASKMAN) {
+            quick::hide();
             start::toggle();
         } else if (wp == HSHELL_FLASH) {
             for (Button &b : g_buttons)
@@ -955,6 +1042,15 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 changed();
                 TRACKMOUSEEVENT t{sizeof t, TME_LEAVE | TME_HOVER, w, 500};
                 TrackMouseEvent(&t);
+            }
+            return 0;
+        }
+        case WM_MOUSEWHEEL: {
+            POINT sp{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(w, &sp);
+            if (Canvas::from_right) sp.x = bar().right - 1 - sp.x;
+            if (place_at(sp.x).part == Part::Status) {
+                quick::scroll_volume(GET_WHEEL_DELTA_WPARAM(wp));
             }
             return 0;
         }

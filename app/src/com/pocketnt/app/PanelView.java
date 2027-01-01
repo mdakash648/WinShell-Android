@@ -2032,9 +2032,10 @@ final class PanelView extends View {
         // Either key can come first. If the IME takes Shift, Windows only sees Alt or Ctrl.
         if (shift) return onKeyDown(keyCode, event) && !first;
         if (keyCode == KeyEvent.KEYCODE_ALT_LEFT || keyCode == KeyEvent.KEYCODE_ALT_RIGHT
-                || keyCode == KeyEvent.KEYCODE_CTRL_LEFT || keyCode == KeyEvent.KEYCODE_CTRL_RIGHT)
+                || keyCode == KeyEvent.KEYCODE_CTRL_LEFT || keyCode == KeyEvent.KEYCODE_CTRL_RIGHT
+                || keyCode == KeyEvent.KEYCODE_META_LEFT || keyCode == KeyEvent.KEYCODE_META_RIGHT)
             return onKeyDown(keyCode, event);
-        if (!composing.isEmpty() || virtualKey(keyCode) == 0) return false;
+        if ((!composing.isEmpty() && !commandHeld(event)) || virtualKey(keyCode) == 0) return false;
         // Some show what they compose in a window of their own and do not tell: Backspace, Esc and the arrows may be for that.
         // What they do not want comes to onKeyDown.
         if (first && !commandHeld(event) && (keyCode == KeyEvent.KEYCODE_DEL || keyCode == KeyEvent.KEYCODE_ESCAPE || keyCode == KeyEvent.KEYCODE_ENTER

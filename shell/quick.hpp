@@ -15,6 +15,8 @@ struct HardwareState {
     bool bridge_ready = false;  // set true in Phase 2 when Android sends live state
     bool wifi_on = true;
     bool wifi_connected = false;
+    bool mobile_connected = false;
+    bool ethernet_connected = false;
     wchar_t wifi_name[64] = L"";
     bool bt_on = false;
     bool bt_connected = false;
@@ -30,6 +32,10 @@ bool shown();
 
 Battery battery();
 void draw_battery_icon(Canvas &c, RECT box, const Battery &b, COLORREF color);
+void draw_signal_icon(Canvas &c, RECT box, COLORREF color);
+
+// Adjusts volume from a mouse wheel delta (e.g. scrolling over the taskbar Status pill).
+void scroll_volume(int wheel_delta);
 
 // Called by Phase 2 Android bridge whenever hardware state changes.
 void set_hardware_state(const HardwareState &state);
