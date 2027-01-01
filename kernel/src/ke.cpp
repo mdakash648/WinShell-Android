@@ -1,3 +1,4 @@
+#include "crash.hpp"
 #include "ke.hpp"
 #include "boot.hpp"
 
@@ -9,6 +10,7 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -21,9 +23,11 @@
 
 #include "console.hpp"
 #include "file.hpp"
+#include "fs.hpp"
 #include "log.hpp"
 #include "nt/condrv.hpp"
 #include "nt/alpc.hpp"
+#include "nt/debug.hpp"
 #include "nt/token.hpp"
 #include "registry.hpp"
 #include "syscall.hpp"
@@ -254,6 +258,7 @@ static void adopt(Cell* c, const std::shared_ptr<Object>& o) {
 bool share(const std::shared_ptr<Object>& o) {
     if (o->cell) return true;
     Guard g;
+    if (g_detached) return false;
     Cell* c = nullptr;
     switch (o->type) {
         case ObjType::Event: {
@@ -285,6 +290,7 @@ bool share(const std::shared_ptr<Object>& o) {
         }
         default: return false;
     }
+    c->label = o->label;
     adopt(c, o);
     return true;
 }
@@ -296,6 +302,7 @@ std::shared_ptr<Object> share_section(const Section& s) {
     c->prot = s.prot;
     c->attrs = s.attrs;
     c->image = s.image;
+    c->label = s.label;
     c->nt_path = sstr(s.nt_path);
     c->host_path.assign(s.host_path.data(), s.host_path.size());
     if (s.host_path.empty()) {
@@ -343,6 +350,8 @@ std::shared_ptr<Object> proxy(Cell* c) {
             p->peb = c->peb;
             p->params = c->params;
             p->main_tid = c->main_tid;
+            p->main_teb = c->main_teb;
+            p->image_base = c->image_base;
             p->image_path = str(c->nt_path);
             p->image_dev = c->image_dev;
             p->image_ino = c->image_ino;
@@ -484,6 +493,10 @@ void detach(u32 status) {
     // so nothing of this process may touch the state after this.
     for (Cell *c = s.cells, *next; c; c = next) {
         next = c->next;
+        if (c->type == ObjType::Process && c->debug_host_pid == getpid()) {
+            c->debug_host_pid = 0;
+            c->debug_object_id = 0;
+        }
         if (!(c->holders & bit)) continue;
         if (c->type == ObjType::Mutant && c->owner && process_of_thread(c->owner) == pid) {
             c->owner = 0;
@@ -500,7 +513,10 @@ void detach(u32 status) {
     wake_holders(wake & ~bit);
 }
 
+static std::atomic<bool> g_ending{false};  // the session, and all in it
+
 void kill_all() {
+    g_ending = true;
     if (!session_has(SLOT_KE)) return;
     for (auto& s : state().slots)
         if (i32 pid = s.host_pid; pid > 0) kill(pid, SIGKILL);
@@ -516,6 +532,15 @@ std::vector<u32> user_programs() {
     return out;
 }
 
+std::vector<std::pair<int, std::u16string>> running() {
+    std::vector<std::pair<int, std::u16string>> out;
+    if (!session_has(SLOT_KE)) return out;
+    Guard g;
+    for (auto& s : state().slots)
+        if (s.host_pid > 0 && s.process) out.emplace_back(s.host_pid, str(s.process->nt_path));
+    return out;
+}
+
 void reap_dead() {
     if (!session_has(SLOT_KE)) return;
     for (int i = 0; i < kMaxProcesses; ++i) {
@@ -525,7 +550,10 @@ void reap_dead() {
         Slot& s = state().slots[i];
         if (s.host_pid != pid) continue;
         u64 bit = 1ull << i, wake = 0;
-        if (s.process && s.process->exit_status == st::PENDING) s.process->exit_status = 0xC0000005;
+        if (s.process && s.process->exit_status == st::PENDING) {
+            s.process->exit_status = 0xC0000005;
+            if (!g_ending) crash_vanished(*s.process);
+        }
         if (s.process) {
             if (!s.process->ended) s.process->ended = shown_time_100ns();
             leave_jobs(s.process);
@@ -595,6 +623,26 @@ u64 process_of_thread(u64 tid) {
 
 // ---- objects on the way -------------------------------------------------------------------
 
+// A process that ends gives its cells back while it still answers others: from then on it has none to send.
+u64 send_cell(const Object& o) {
+    Guard g;
+    if (g_detached || !o.cell) return 0;
+    o.cell->in_flight++;
+    return reinterpret_cast<u64>(o.cell);
+}
+
+std::shared_ptr<Object> receive_cell(u64 at) {
+    Guard g;
+    Cell* c = reinterpret_cast<Cell*>(at);
+    if (g_detached || !win32k::in_session(at) || c->magic != kCellMagic || !c->in_flight.load()) {
+        logf("[object] what another process sent is not there any more");
+        return nullptr;
+    }
+    auto o = proxy(c);
+    c->in_flight--;
+    return o;
+}
+
 bool encode_object(const std::shared_ptr<Object>& o, SpecHandle& h, std::vector<int>& fds) {
     auto send_fd = [&](int fd) {
         int d = fd < 0 ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 3);
@@ -643,12 +691,10 @@ bool encode_object(const std::shared_ptr<Object>& o, SpecHandle& h, std::vector<
         case ObjType::Thread: {
             auto* t = static_cast<Thread*>(o.get());
             auto p = t->remote ? t->remote : process_ref();
-            if (!p->cell) return false;
             h.kind = 6;
-            h.cell = reinterpret_cast<u64>(p->cell);
+            h.cell = send_cell(*p);
             h.size = t->tid;
-            p->cell->in_flight++;
-            return true;
+            return h.cell != 0;
         }
         case ObjType::Section:
             if (!o->cell) {
@@ -671,9 +717,8 @@ bool encode_object(const std::shared_ptr<Object>& o, SpecHandle& h, std::vector<
         if (!share(o)) return false;
     }
     h.kind = 2;
-    h.cell = reinterpret_cast<u64>(o->cell);
-    o->cell->in_flight++;
-    return true;
+    h.cell = send_cell(*o);
+    return h.cell != 0;
 }
 
 std::shared_ptr<Object> decode_object(const SpecHandle& h, std::vector<int>& fds) {
@@ -704,13 +749,7 @@ std::shared_ptr<Object> decode_object(const SpecHandle& h, std::vector<int>& fds
             f->options = h.options;
             return f;
         }
-        case 2: {
-            Guard g;
-            Cell* c = reinterpret_cast<Cell*>(h.cell);
-            auto o = proxy(c);
-            c->in_flight--;
-            return o;
-        }
+        case 2: return receive_cell(h.cell);
         case 3: {
             auto s = std::make_shared<Section>();
             s->fd = take_fd();
@@ -727,10 +766,9 @@ std::shared_ptr<Object> decode_object(const SpecHandle& h, std::vector<int>& fds
         case 4: return make_token(h.size);
         case 5: return open_key_path(h.nt_path);
         case 6: {
-            Guard g;
-            Cell* c = reinterpret_cast<Cell*>(h.cell);
-            auto p = std::static_pointer_cast<Process>(proxy(c));
-            c->in_flight--;
+            auto o = receive_cell(h.cell);
+            if (!o || o->type != ObjType::Process) return nullptr;
+            auto p = std::static_pointer_cast<Process>(o);
             if (!p->remote) return find_thread(h.size);
             return remote_thread(p, h.size);
         }
@@ -756,6 +794,9 @@ std::string pack(const Message& m) {
     u32 n = static_cast<u32>(m.objects.size());
     raw(&n, 4);
     for (auto& h : m.objects) s += encode_handle(h);
+    u32 dlen = static_cast<u32>(m.data.size());
+    raw(&dlen, 4);
+    if (dlen) raw(m.data.data(), dlen);
     u32 len = static_cast<u32>(s.size() - 4);
     std::memcpy(s.data(), &len, 4);
     return s;
@@ -774,6 +815,14 @@ bool unpack(const std::string& s, Message& m) {
         SpecHandle h;
         if (!decode_handle(s, at, h)) return false;
         m.objects.push_back(std::move(h));
+    }
+    if (at + 4 <= s.size()) {
+        u32 dlen = 0;
+        std::memcpy(&dlen, s.data() + at, 4);
+        at += 4;
+        if (at + dlen <= s.size()) {
+            m.data.assign(s.data() + at, dlen);
+        }
     }
     return true;
 }
@@ -829,6 +878,10 @@ void answer(Message& q, Message& a) {
             static_assert(sizeof(MemInfo) <= sizeof(a.a));
             a.status = as.query(q.a[0], mi) ? st::SUCCESS : st::INVALID_PARAMETER;
             std::memcpy(a.a, &mi, sizeof(mi));
+            if (auto sec = as.section_at(q.a[0]); sec && !sec->nt_path.empty()) {
+                std::u16string dev = device_path(sec->nt_path);
+                a.data.assign(reinterpret_cast<const char*>(dev.data()), dev.size() * 2);
+            }
             break;
         }
         case RpcOp::MapView: {
@@ -843,6 +896,10 @@ void answer(Message& q, Message& a) {
         }
         case RpcOp::UnmapView:
             a.status = as.unmap_view(q.a[0], q.a[1]);
+            break;
+        case RpcOp::OpenImageCow:
+            a.a[0] = as.open_image_cow(q.a[0], q.a[1]);
+            a.status = st::SUCCESS;
             break;
         case RpcOp::CloseHandle:
             a.status = close_handle(q.a[0]);
@@ -895,6 +952,116 @@ void answer(Message& q, Message& a) {
             pthread_sigmask(SIG_SETMASK, &none, &mine);
             a.status = run_control_handlers(static_cast<u32>(q.a[0]));
             pthread_sigmask(SIG_SETMASK, &mine, nullptr);
+            break;
+        }
+        case RpcOp::CreateThread: {
+            u64 start = q.a[0], param = q.a[1];
+            u32 flags = static_cast<u32>(q.a[2]);
+            u64 reserve = q.a[3], commit = q.a[4];
+            sigset_t none, mine;
+            sigemptyset(&none);
+            pthread_sigmask(SIG_SETMASK, &none, &mine);
+            std::shared_ptr<Thread> th;
+            a.status = create_thread(start, param, (flags & 1 /*THREAD_CREATE_FLAGS_CREATE_SUSPENDED*/) != 0, reserve, commit, th);
+            pthread_sigmask(SIG_SETMASK, &mine, nullptr);
+            if (nt_success(a.status) && th) {
+                a.a[0] = th->tid;
+                a.a[1] = th->first_teb ? th->first_teb : th->teb;
+            }
+            break;
+        }
+        case RpcOp::TerminateThread: {
+            u64 tid = q.a[0];
+            u32 status = static_cast<u32>(q.a[1]);
+            auto th = find_thread(tid);
+            if (!th) {
+                a.status = st::INVALID_HANDLE;
+                break;
+            }
+            terminate_thread(th, status);
+            a.status = st::SUCCESS;
+            break;
+        }
+        case RpcOp::SuspendThread:
+        case RpcOp::ResumeThread:
+        case RpcOp::GetContextThread:
+        case RpcOp::SetContextThread:
+        case RpcOp::SuspendProcess:
+        case RpcOp::ResumeProcess:
+        case RpcOp::DebugPostEvent:
+        case RpcOp::DebugContinue:
+        case RpcOp::DebugAttach:
+        case RpcOp::DebugDetach:
+        case RpcOp::DebugGetModules:
+        case RpcOp::DebugGetThreads:
+        case RpcOp::FlushInstructionCache:
+            handle_debug_rpc(q, a);
+            break;
+        case RpcOp::ReadMemory: {  // (addr, len): bytes in a.data
+            const u64 addr = q.a[0];
+            const u64 len = std::min<u64>(q.a[1], 1u << 20);
+            if (!len) {
+                a.status = st::SUCCESS;
+                break;
+            }
+            a.data.resize(len);
+            u64 done = 0;
+            while (done < len) {
+                const u64 cur = addr + done;
+                const u64 chunk = std::min<u64>(len - done, kPage - (cur & (kPage - 1)));
+                if (!as.readable(cur, chunk)) break;
+                iovec from{gp<void>(cur), chunk}, to{a.data.data() + done, chunk};
+                if (process_vm_readv(getpid(), &to, 1, &from, 1, 0) != static_cast<ssize_t>(chunk)) break;
+                done += chunk;
+            }
+            a.data.resize(done);
+            a.a[0] = done;
+            a.status = done == len ? st::SUCCESS : st::PARTIAL_COPY;
+            break;
+        }
+        case RpcOp::WriteMemory: {  // (addr, bytes in q.data)
+            const u64 addr = q.a[0];
+            const u64 len = q.data.size();
+            if (!len) {
+                a.status = st::SUCCESS;
+                break;
+            }
+            u64 done = 0;
+            bool touched_exec = false;
+            while (done < len) {
+                const u64 cur = addr + done;
+                const u64 chunk = std::min<u64>(len - done, kPage - (cur & (kPage - 1)));
+                const bool was_writable = as.writable(cur, chunk);
+                u64 pbase = cur & ~(kPage - 1);
+                u64 psize = kPage;
+                u32 old_prot = 0;
+                bool temp_prot = false;
+                if (!was_writable) {
+                    MemInfo mi{};
+                    if (!as.query(pbase, mi) || mi.State != MEM_COMMIT) break;
+                    const bool exec = (mi.Protect & 0xF0) != 0;
+                    const u32 want = exec ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
+                    if (!nt_success(as.protect(pbase, psize, want, old_prot))) break;
+                    temp_prot = true;
+                    if (exec) touched_exec = true;
+                } else {
+                    MemInfo mi{};
+                    if (as.query(pbase, mi) && (mi.Protect & 0xF0)) touched_exec = true;
+                }
+                // Linux copies, which says so where this process cannot write; this thread would end it with a fault.
+                about_to_write(cur, chunk);
+                iovec from{q.data.data() + done, chunk}, to{gp<void>(cur), chunk};
+                const bool wrote = process_vm_writev(getpid(), &from, 1, &to, 1, 0) == static_cast<ssize_t>(chunk);
+                if (temp_prot) {
+                    u32 ignored = 0;
+                    as.protect(pbase, psize, old_prot, ignored);
+                }
+                if (!wrote) break;
+                done += chunk;
+            }
+            if (touched_exec && done) __builtin___clear_cache(gp<char>(addr), gp<char>(addr + done));
+            a.a[0] = done;
+            a.status = done == len ? st::SUCCESS : st::PARTIAL_COPY;
             break;
         }
         default: a.status = st::NOT_IMPLEMENTED; break;
@@ -964,6 +1131,8 @@ void start() {
         c->peb = p.peb;
         c->params = p.params;
         c->main_tid = p.main_tid;
+        c->main_teb = p.main_teb;
+        c->image_base = p.image_base;
         c->nt_path = sstr(p.image_path);
         c->image_dev = p.image_dev;
         c->image_ino = p.image_ino;
@@ -971,6 +1140,7 @@ void start() {
         c->info = p.image;
         c->protection = p.protection;
     }
+    crash_ready();
     int s = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     sockaddr_un a;
     socklen_t n = address_of(getpid(), a);

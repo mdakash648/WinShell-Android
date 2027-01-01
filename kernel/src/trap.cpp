@@ -4,6 +4,7 @@
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/uio.h>
 #include <sys/prctl.h>
@@ -16,18 +17,28 @@
 #include <vector>
 #include <unordered_map>
 
+#include "crash.hpp"
 #include "boot.hpp"
 #include "cpu.hpp"
 #include "console.hpp"
 #include "image.hpp"
 #include "spawn.hpp"
 #include "nt/power.hpp"
+#include "nt/debug.hpp"
 #include "ke.hpp"
 #include "log.hpp"
 #include "oldlinux.hpp"
 #include "syscall.hpp"
 #include "vm.hpp"
 #include "win32k/session.hpp"
+
+// there are some troubles to include linux/signal.h
+// for only one this define
+#ifdef __linux__
+#ifndef SS_AUTODISARM
+#define SS_AUTODISARM (1U << 31)
+#endif
+#endif
 
 namespace pn {
 
@@ -48,9 +59,31 @@ bool host_pc(u64 pc) {
 
 std::atomic<u32> g_faults[3];  // for POCKETNT_COUNT: unaligned accesses that had to be done here, and other faults
 
+// What another process wrote to (RpcOp::WriteMemory), by a thread that never goes back to the program: the next one that does tells
+// the translator.
+static std::mutex g_wrote_for_others_mu;
+static std::vector<u64> g_wrote_for_others;
+static std::atomic<bool> g_wrote_for_others_any{false};
+
 void about_to_write(u64 addr, u64 len) {
+    AddressSpace::get().open_image_cow(addr, len);
     auto pages = AddressSpace::get().open_clean(addr, len);
-    if (t_self) t_self->wrote_code.insert(t_self->wrote_code.end(), pages.begin(), pages.end());
+    if (pages.empty()) return;
+    if (t_self) {
+        t_self->wrote_code.insert(t_self->wrote_code.end(), pages.begin(), pages.end());
+        return;
+    }
+    std::lock_guard lk(g_wrote_for_others_mu);
+    g_wrote_for_others.insert(g_wrote_for_others.end(), pages.begin(), pages.end());
+    g_wrote_for_others_any = true;
+}
+
+void take_wrote_code() {
+    if (!g_wrote_for_others_any.load(std::memory_order_relaxed) || !t_self) return;
+    std::lock_guard lk(g_wrote_for_others_mu);
+    t_self->wrote_code.insert(t_self->wrote_code.end(), g_wrote_for_others.begin(), g_wrote_for_others.end());
+    g_wrote_for_others.clear();
+    g_wrote_for_others_any = false;
 }
 
 StackGrowth grow_stack(u64 addr) {
@@ -100,10 +133,39 @@ static bool pass_over(ucontext_t* uc, u64 addr) {
     return true;
 }
 
+extern "C" char __executable_start;
+
+// Where this thread is in the kernel's own code, as offsets for llvm-symbolizer.
+// Runs in a signal handler, on a thread that may hold any lock: it takes none and allocates nothing.
+static void own_stack(ucontext_t* uc, char (&out)[26 * 18]) {
+    int n = 0;
+    auto add = [&](u64 a) {
+        a = (a & 0xFFFFFFFFFFull) - (reinterpret_cast<u64>(&__executable_start) & 0xFFFFFFFFFFull);
+        n += std::snprintf(out + n, sizeof out - n, " %llx", static_cast<unsigned long long>(a));
+    };
+    add(uc_pc(uc));
+#ifdef __aarch64__
+    add(uc->uc_mcontext.regs[30]);
+#endif
+    u64 fp = uc_frame(uc);
+    for (int i = 0; i < 24 && fp && !(fp & 7); ++i) {
+        u64 frame[2];
+        iovec to{frame, sizeof frame}, from{reinterpret_cast<void*>(fp), sizeof frame};
+        if (process_vm_readv(getpid(), &to, 1, &from, 1, 0) != static_cast<ssize_t>(sizeof frame)) break;
+        add(frame[1]);
+        if (frame[0] <= fp) break;
+        fp = frame[0];
+    }
+}
+
 static void dump_and_die(const char* what, siginfo_t* si, ucontext_t* uc) {
     logf("[crash] %s in %s code: addr=%llx pc=%llx", what, host_pc(uc_pc(uc)) ? "kernel" : "Windows", (unsigned long long)si->si_addr,
          (unsigned long long)uc_pc(uc));
     dump_registers(uc);
+    char at[26 * 18], b[600];
+    own_stack(uc, at);
+    std::snprintf(b, sizeof b, "%s, address %llx%s, at%s", what, (unsigned long long)si->si_addr, t_self && t_self->in_call.load() ? ", in a service" : "", at);
+    crash_kernel(b);
     _exit(128 + si->si_signo);
 }
 
@@ -304,31 +366,11 @@ NTSYS(NtCallbackReturn) {
     jump_back(co->back);
 }
 
-extern "C" char __executable_start;
 
-// Where this thread is in the kernel's own code, as offsets for llvm-symbolizer. Sent by a
-// thread that waits too long for a lock this one holds.
-// Runs in a signal handler, on a thread that may hold any lock: it takes none and allocates nothing.
+// Sent by a thread that waits too long for a lock this one holds.
 void log_own_stack(ucontext_t* uc) {
     char out[26 * 18];
-    int n = 0;
-    auto add = [&](u64 a) {
-        a = (a & 0xFFFFFFFFFFull) - (reinterpret_cast<u64>(&__executable_start) & 0xFFFFFFFFFFull);
-        n += std::snprintf(out + n, sizeof out - n, " %llx", static_cast<unsigned long long>(a));
-    };
-    add(uc_pc(uc));
-#ifdef __aarch64__
-    add(uc->uc_mcontext.regs[30]);
-#endif
-    u64 fp = uc_frame(uc);
-    for (int i = 0; i < 24 && fp && !(fp & 7); ++i) {
-        u64 frame[2];
-        iovec to{frame, sizeof frame}, from{reinterpret_cast<void*>(fp), sizeof frame};
-        if (process_vm_readv(getpid(), &to, 1, &from, 1, 0) != static_cast<ssize_t>(sizeof frame)) break;
-        add(frame[1]);
-        if (frame[0] <= fp) break;
-        fp = frame[0];
-    }
+    own_stack(uc, out);
     logf("[session] thread %d is at%s", gettid(), out);
 }
 
@@ -722,6 +764,7 @@ void run_initial_thread(Thread* th, const Context& ctx) {
 void exit_current_thread(u32 status) {
     Thread* th = t_self;
     if (!th) exit_process(status);
+    debug_notify_thread_exit(status);
     th->exit_status = status;
     if (g_old_signal_stack) {
         // A signal from now on would be put over the registers that in_call leads to, and others may be looking at them.
@@ -734,6 +777,8 @@ void exit_current_thread(u32 status) {
 
 void exit_process(u32 status) {
     if (t_self) stop_other_threads();
+    debug_notify_process_exit(status);  // once, and with nothing else running
+    debug_leaving();
     {
         std::lock_guard lk(wait_mutex());
         process().exit_status = status;
@@ -777,6 +822,7 @@ static void* host_thread_main(void* p) {
         std::unique_lock lk(wait_mutex());
         wait_cv().wait(lk, [&] { return th->suspend_count == 0 || th->exited || th->ending; });
     }
+    debug_notify_thread_create(th->start);
     {
         std::lock_guard lk(wait_mutex());
         if (th->set_context) merge_context(*th->set_context, ctx), th->set_context.reset();

@@ -88,7 +88,10 @@ u64 create_menu(u32 tid, bool popup) {
     return m->h;
 }
 
-// The item an (item, by-position) pair names, searching submenus by command id.
+// The item an (item, by-position) pair names, searching submenus by command id. An item that opens a submenu has an identifier of
+// its own as well (MENUITEMINFO.wID beside hSubMenu), and is what the identifier names where no plain item below this menu has it:
+// programs that change such an item by its identifier, as tray menus written with Go's systray do, would otherwise be told it is not
+// there and insert it once more.
 MenuItem* find_menu_item(Menu* m, u32 item, bool by_pos, Menu** owner, size_t* index, int depth) {
     if (!m || depth > 8) return nullptr;
     if (by_pos) {
@@ -97,6 +100,8 @@ MenuItem* find_menu_item(Menu* m, u32 item, bool by_pos, Menu** owner, size_t* i
         if (index) *index = item;
         return &m->items[item];
     }
+    MenuItem* opens = nullptr;
+    size_t opens_at = 0;
     for (size_t i = 0; i < m->items.size(); ++i) {
         MenuItem& x = m->items[i];
         if (x.id == item && !x.sub) {
@@ -104,10 +109,16 @@ MenuItem* find_menu_item(Menu* m, u32 item, bool by_pos, Menu** owner, size_t* i
             if (index) *index = i;
             return &x;
         }
-        if (x.sub)
+        if (x.sub) {
             if (MenuItem* r = find_menu_item(menu_of(x.sub), item, false, owner, index, depth + 1)) return r;
+            if (x.id == item && !opens) opens = &x, opens_at = i;
+        }
     }
-    return nullptr;
+    if (opens) {
+        if (owner) *owner = m;
+        if (index) *index = opens_at;
+    }
+    return opens;
 }
 
 static void free_menu(Menu* m, bool subs, int depth = 0) {
@@ -196,7 +207,9 @@ Rect menu_bar_rect(Window* w) {
 
 void menu_bar_paint(Painter& p, Window* w, const Rect& bar) {
     Menu* m = menu_of(w->menu);
-    p.fill(bar, 0xFFFFFF);
+    u32 ink = 0, gray = 0x6D6D6D, hot = 0;
+    const bool own = m && menu_ground(p, *m, bar, ink, gray, hot);
+    if (!own) p.fill(bar, 0xFFFFFF);
     if (!m) return;
     i32 ox = w->rect().left, oy = w->rect().top;
     lay_out(m, bar.left - ox, bar.top - oy, bar.right - ox);
@@ -204,13 +217,15 @@ void menu_bar_paint(Painter& p, Window* w, const Rect& bar) {
         const MenuItem& x = m->items[i];
         if (x.separator()) continue;
         Rect r = offset(x.rc, ox, oy);
-        if (m->hot == static_cast<i32>(i)) {
+        if (own && m->hot == static_cast<i32>(i)) {
+            p.fill(r, hot, bar);
+        } else if (m->hot == static_cast<i32>(i)) {
             p.fill(r, 0x99D1FF, bar);
             p.fill(Rect{r.left + 1, r.top + 1, r.right - 1, r.bottom - 1}, 0xCCE8FF, bar);
         }
         int mark;
         std::u16string s = item_label(x, &mark);
-        u32 px = (x.state & MFS_GRAYED) || !w->nc_active ? 0x6D6D6D : 0;
+        u32 px = (x.state & MFS_GRAYED) || !w->nc_active ? gray : ink;
         p.text(intersect(r, bar), r.left + dp(7), r.top + dp(2), s, px);
         if (m->hot >= 0 && mark >= 0) {  // underlined while the menu is in use
             const Rect u = p.letter(s, mark, false);
@@ -253,10 +268,16 @@ void menu_bar_by_program(Call& c, Window* w) {
     d->region = {offset(bar, -ox, -oy)};
     d->has_region = true;
     d->layout = ~0ull;
-    // Its rightmost point is of the ground: whether that changes tells whether the program painted.
+    // Points along its top: whether one of them changes tells whether the program painted. A program can leave out a part for buttons of its own.
     constexpr u32 kMark = 0xFEFFFE;
-    const Rect mark{bar.right - 1, bar.top, bar.right, bar.top + 1};
-    { Painter p(w); p.fill(mark, kMark); }
+    constexpr int kMarks = 8;
+    u32 under[kMarks];
+    auto mark = [&](int i) { const i32 x = bar.right - 1 - bar.width() * i / kMarks; return Rect{x, bar.top, x + 1, bar.top + 1}; };
+    {
+        Painter p(w);
+        for (int i = 0; i < kMarks; ++i) under[i] = p.at(mark(i).left, bar.top);
+        for (int i = 0; i < kMarks; ++i) p.fill(mark(i), kMark);
+    }
     w->bar_asked = true;
     HeapBlock b(sizeof(Item));
     auto told = [&](u32 msg, const void* what, size_t n) {
@@ -269,7 +290,13 @@ void menu_bar_by_program(Call& c, Window* w) {
     const Bar all{menu, hdc, 0xA00, 0};
     bool there = told(0x91 /*WM_UAHDRAWMENU*/, &all, sizeof all), own = false;
     if (there) {
-        { Painter p(w); own = p.at(mark.left, mark.top) != kMark; }
+        {
+            Painter p(w);
+            for (int i = 0; i < kMarks; ++i) {
+                if (p.at(mark(i).left, bar.top) != kMark) own = true;
+                else p.fill(mark(i), under[i]);
+            }
+        }
         for (size_t i = 0; there && own && i < m->items.size(); ++i) {
             const MenuItem& x = m->items[i];
             if (x.separator()) continue;

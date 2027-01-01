@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -601,7 +602,8 @@ void compact_journal(const std::string& path, const std::u16string& user_sid) {
     auto num = [&](size_t at) { return rd<u32>(in.data(), static_cast<u32>(at)); };
     // Compact earlier so child processes do not replay thousands of stale journal records on startup.
     const bool with_later = num(0) == kCompacted && num(16) == 4 && num(20) == 2;  // 1 up to 0.2.12
-    if (with_later && got < 2ull * num(4) + (64u << 10)) return;
+    // Every process reads what has been added since, so of a large one (Office, Visual Studio) it may not be as much again.
+    if (with_later && got < num(4) + std::min<u64>(num(4), 16u << 20) + (64u << 10)) return;
     if (!with_later && got < (64u << 10)) return;
 
     struct Record {
@@ -1280,7 +1282,7 @@ static void add_devices(RegNode& n) {
             if (RegNode* k = same_name(d.cls, n.name) ? &ensure(n, d.driver_key.substr(d.cls.size() + 1), true) : nullptr; k && k->values.empty()) {
                 add_text(*k, d.driver);
                 if (same_name(n.name, u"{4d36e968-e325-11ce-bfc1-08002be10318}") && win32k::gpu_enabled()) {
-                    const u64 dedicated = std::min<u64>(host_memory().total / 8, 1ull << 30) & ~u64{0xFFFFF};
+                    const u64 dedicated = win32k::gpu_dedicated_memory();
                     k->values.push_back({u"HardwareInformation.qwMemorySize", 11, std::vector<u8>(reinterpret_cast<const u8*>(&dedicated), reinterpret_cast<const u8*>(&dedicated) + 8)});
                 }
             }
@@ -1306,21 +1308,45 @@ void reg_devices_changed(const std::vector<ListedDevice>& before) {
 }
 
 void reg_network_interfaces(const std::vector<Interface>& all) {
+    if (!g_root) return;  // session host has no registry
     RegistryLock lk;
     for (const auto& i : all) {
         if (i.type == 24) continue;
-        for (const char16_t* stack : {u"Tcpip", u"Tcpip6"}) {
+        for (const char16_t* stack : {u"Tcpip6", u"Tcpip"}) {
             const std::u16string path =
                 std::u16string(u"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Services\\") + stack +
                 u"\\Parameters\\Interfaces\\" + i.guid;
             std::shared_ptr<RegNode> nic;
             bool created = false;
             if (!nt_success(reg_create(path, reg::OPTION_VOLATILE, {}, nic, created)) || !nic) continue;
-            if (!stack[5]) {
+            if (!stack[5] && !reg_value(*nic, u"NameServer")) {
                 set_dword(*nic, u"EnableDHCP", 0);
-                set_sz(*nic, u"NameServer", u"192.0.2.53");
+                set_sz(*nic, u"NameServer", kNameServerText);
             }
         }
+    }
+}
+
+static std::vector<std::u16string> g_adapters;  // those that have their keys
+
+void reg_add_adapters() {
+    if (!g_root) return;  // session host has no registry
+    const auto all = interfaces();
+    RegistryLock lk;
+    for (auto& i : all) {
+        if (std::find(g_adapters.begin(), g_adapters.end(), i.guid) != g_adapters.end()) continue;
+        std::shared_ptr<RegNode> nic;
+        bool created, there = true;
+        for (const char16_t* stack : {u"Tcpip6", u"Tcpip"})
+            there &= nt_success(reg_create(u"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Services\\" + std::u16string(stack) + u"\\Parameters\\Interfaces\\" + i.guid,
+                                           reg::OPTION_VOLATILE, u"", nic, created));
+        if (!there) continue;
+        g_adapters.push_back(i.guid);
+        if (i.type == 24 || !nic || reg_value(*nic, u"NameServer")) continue;  // one that a person set stays
+        const u32 off = 0;
+        reg_set_value(*nic, u"EnableDHCP", reg::REG_DWORD, reinterpret_cast<const u8*>(&off), sizeof off);
+        reg_set_value(*nic, u"NameServer", reg::REG_SZ, reinterpret_cast<const u8*>(kNameServerText), sizeof kNameServerText);
+        PN_INFO("[registry] %s came: it has the name server, too", i.name.c_str());
     }
 }
 
@@ -1532,6 +1558,7 @@ static NTSTATUS walk(const std::vector<std::u16string>& parts, size_t count, boo
     if (depth > 16) return 0xC0000034;
     if (parts.empty() || upcase(parts[0]) != u"REGISTRY") return 0xC0000033;  // OBJECT_NAME_INVALID
     RegNode* cur = g_root.get();
+    if (!cur) return 0xC0000034;  // registry not initialized in this process (e.g. session host)
     for (size_t i = 1; i < count; ++i) {
         RegNode* next = reg_child(*cur, parts[i]);
         if (!next) return 0xC0000034;
@@ -1658,6 +1685,13 @@ static void fix_software_classes() {
         command(with, u"with");
     }
     drop_key(ensure(ensure(all, u"shellex", false), u"ContextMenuHandlers", false), u"Open With");
+    // Programs that ask for it themselves, or open a file that nothing is registered for: shell32 makes this class.
+    const std::u16string launcher = u"{B6EFE5F2-05F9-4B51-9562-D392EF984671}";
+    RegNode& server = ensure(ensure(ensure(*classes, u"CLSID", false), launcher, false), u"LocalServer32", false);
+    set_sz(server, u"", ours + u"with");
+    for (const char16_t* at : {u"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OpenWith",
+                               u"\\REGISTRY\\MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\OpenWith"})
+        if (RegNode* key = nullptr; nt_success(walk(split(at), split(at).size(), false, key))) set_sz(*key, u"OpenWithLauncher", launcher);
     // These have a type with a program that is not in the image, such as Media Player, or with none at all: then the
     // first verb there is would run, which is to print a picture.
     const bool viewer = program_there(u"\"%ProgramFiles%\\Windows Photo Viewer\\PhotoViewer.dll\"");
@@ -1796,7 +1830,7 @@ static void load_display_keys() {
         const std::u16string ver = u"10." + widen(std::to_string(g_config.build)) + u".1.0";
         const std::u16string bios = hw.valid ? u"PocketNT Vulkan " + widen(hw.driver_name + (hw.driver_info.empty() ? "" : " " + hw.driver_info))
                                              : std::u16string(u"PocketNT");
-        const u64 dedicated = std::min<u64>(host_memory().total / 8, 1ull << 30) & ~u64{0xFFFFF};
+        const u64 dedicated = win32k::gpu_dedicated_memory();
         const std::u16string video_key = u"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\{504E5400-0001-4000-8000-000000000002}\\0000";
 
         if (RegNode* hw_node = reg_child(*machine, u"HARDWARE")) {
@@ -1829,8 +1863,7 @@ static void load_display_keys() {
     g_replaying = prev;
 }
 
-// Registers PocketNT's Vulkan ICD manifest under HKLM\SOFTWARE\Khronos\Vulkan\Drivers
-// when both the host pntvk daemon and the Windows ICD files are present.
+// Where Windows' Vulkan library looks for drivers: ours, when it is there.
 static void load_vulkan_keys() {
     if (g_vulkan_keys_loaded || !g_root) return;
     g_vulkan_keys_loaded = true;
@@ -1845,8 +1878,12 @@ static void load_vulkan_keys() {
         if (RegNode* sw = reg_child(*machine, u"SOFTWARE")) {
             RegNode& drv64 = ensure(ensure(ensure(*sw, u"Khronos", true), u"Vulkan", true), u"Drivers", true);
             set_dword(drv64, u"C:\\Windows\\System32\\pntvk.json", 0);
-            // WOW6432Node is intentionally not registered until 32-bit x86 pntvk32.dll is stable,
-            // so 32-bit apps probing Vulkan fall back cleanly to Direct3D/OpenGL instead of crashing.
+            ResolvedPath j32, d32;
+            if (nt_success(resolve_nt_path(u"\\??\\C:\\Windows\\SysWOW64\\pntvk.json", j32)) && j32.exists &&
+                nt_success(resolve_nt_path(u"\\??\\C:\\Windows\\SysWOW64\\pntvk.dll", d32)) && d32.exists) {
+                RegNode& wow = ensure(*sw, u"WOW6432Node", false);
+                set_dword(ensure(ensure(ensure(wow, u"Khronos", true), u"Vulkan", true), u"Drivers", true), u"C:\\Windows\\SysWOW64\\pntvk.json", 0);
+            }
         }
     }
     g_replaying = prev;
@@ -2199,6 +2236,8 @@ bool reg_is_users(const RegNode& n) {
     return name == own || name == own + u"_CLASSES";
 }
 
+bool reg_is_app_hive(const RegNode& n) { return is_app_hive(n); }
+
 void registry_init(const std::string& root, const std::u16string& user_sid) {
     g_user_sid = user_sid;
     std::lock_guard lk(registry_mutex());
@@ -2456,9 +2495,10 @@ void registry_init(const std::string& root, const std::u16string& user_sid) {
         RegNode& nics = ensure(ensure(ensure(services, stack, false), u"Parameters", false), u"Interfaces", false);
         for (auto& i : interfaces()) {
             RegNode& nic = ensure(nics, i.guid, true);
+            if (stack[5]) g_adapters.push_back(i.guid);
             if (i.type == 24 || stack[5]) continue;
             set_dword(nic, u"EnableDHCP", 0);
-            set_sz(nic, u"NameServer", u"192.0.2.53");
+            set_sz(nic, u"NameServer", kNameServerText);
         }
     }
 

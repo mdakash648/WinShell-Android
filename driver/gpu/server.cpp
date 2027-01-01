@@ -55,6 +55,10 @@ struct AHardwareBuffer;
 #include <unordered_map>
 #include <vector>
 
+#ifndef __APPLE__
+#include "../common/linux_memory.hpp"
+#endif
+#include "../common/spirv.hpp"
 #include "../common/protocol.hpp"
 #include "bptc.hpp"
 #include "dxbc.hpp"
@@ -241,6 +245,9 @@ VkPhysicalDevice choose_device(VkInstance instance) {
                         : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU    ? 2
                         : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_OTHER          ? 1
                                                                                  : 0;
+        if (g_probe)
+            log("[gpu] found %s, Vulkan %u.%u%s", p.deviceName, VK_API_VERSION_MAJOR(p.apiVersion), VK_API_VERSION_MINOR(p.apiVersion),
+                worth ? "" : wanted && *wanted ? ", not the one that POCKETNT_GPU names" : ", which is only a program for the processor");
         if (worth > most) most = worth, best = d;
     }
     return best;
@@ -281,9 +288,10 @@ void init_device() {
     app.apiVersion = VK_API_VERSION_1_3;
     VkInstanceCreateInfo ic{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ic.pApplicationInfo = &app;
-    VK(vkCreateInstance(&ic, nullptr, &g_instance));
+    if (const VkResult r = vkCreateInstance(&ic, nullptr, &g_instance))
+        die(r == VK_ERROR_INCOMPATIBLE_DRIVER ? "no Vulkan driver is installed, or none that works" : "vkCreateInstance", r);
     g_physical = choose_device(g_instance);
-    if (!g_physical) die("no Vulkan device");
+    if (!g_physical) die("no Vulkan device to draw with");
 #endif
     u32 n = 0;
     vkGetPhysicalDeviceProperties(g_physical, &g_props);
@@ -323,7 +331,7 @@ void init_device() {
     // buffers, so that nothing is drawn where it should be (#148, #67); state set while drawing goes wrong up to r44 and, on GPUs such
     // as the G57, again up to r50 (#182); and so does rendering without a render pass, up to r51.
     const bool old_mali = g_props.vendorID == 0x13B5 && VK_API_VERSION_MAJOR(g_props.driverVersion) < 52;
-    g_old = !new_api || old_mali || getenv("POCKETNT_GPU_OLD");
+    g_old = !new_api || old_mali || getenv("POCKETNT_GPU_OLD") || g_header->older;
     g_xclipse = g_props.vendorID == 0x144Du || strstr(g_props.deviceName, "Xclipse") != nullptr;
     if (g_xclipse && (g_probe || g_verbose)) log("[gpu] xclipse fast path: plain memory, persistent pipeline cache");
     vkGetPhysicalDeviceMemoryProperties(g_physical, &g_memory);
@@ -419,6 +427,7 @@ void init_device() {
     if (lacks("geometry")) f.features.geometryShader = VK_FALSE;
     g_no_geometry = !f.features.geometryShader;
     if (g_no_geometry) dxbc::no_geometry();
+    if (f.features.shaderStorageImageReadWithoutFormat && !lacks("anyimage")) dxbc::any_image();
     if (!f.features.multiViewport) dxbc::one_viewport();
     dxbc::clip_in_pixels(!f.features.shaderClipDistance, !f.features.shaderCullDistance);
     g_can = f.features;
@@ -504,6 +513,7 @@ void init_device() {
     g_header->max_samples = s & 0xE;
     g_header->level_11_1 = g_can.logicOp && g_can.fragmentStoresAndAtomics;
     g_header->wireframe = g_can.fillModeNonSolid;
+    g_header->loads = g_can.shaderStorageImageReadWithoutFormat && !lacks("anyimage");
     g_header->timestamp_frequency = u64(1e9 / g_props.limits.timestampPeriod);
 #ifdef __ANDROID__
     if (p_android) g_header->direct_present = 1;
@@ -527,49 +537,6 @@ std::atomic<u32> g_arena_count{0};
 #ifdef __APPLE__
 constexpr int MAP_POPULATE = 0;
 int linux_memory(u64, bool&) { return -1; }
-#else
-// Linux' own memory, for drivers that import memory but export none (Mali). What is not cached needs no flushing,
-// although Vulkan may have only a cached type for it. Since Linux 5.10 there is a file for each kind of memory, before
-// it was all /dev/ion (this interface of it is that of Linux 4.12). Says whether what it got is cached.
-int linux_memory(u64 size, bool& cached) {
-    size = (size + 0xFFF) & ~u64(0xFFF);
-    struct {
-        u64 size;
-        u32 fd, fd_flags;
-        u64 heap_flags;
-    } h{size, 0, O_RDWR | O_CLOEXEC, 0};
-    static const int heaps[2] = {open("/dev/dma_heap/system-uncached", O_RDONLY | O_CLOEXEC), open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC)};
-    if (!cached && heaps[0] >= 0 && ioctl(heaps[0], _IOWR('H', 0, decltype(h)), &h) == 0) return int(h.fd);
-    if (heaps[1] >= 0 && ioctl(heaps[1], _IOWR('H', 0, decltype(h)), &h) == 0) return cached = true, int(h.fd);
-
-    static const int ion = open("/dev/ion", O_RDONLY | O_CLOEXEC);
-    if (ion < 0) return -1;
-    struct Heap {
-        char name[32];
-        u32 type, id, reserved[3];
-    };
-    struct Heaps {
-        u32 count, reserved0;
-        u64 at;
-        u32 reserved1, reserved2;
-    };
-    struct Request {
-        u64 size;
-        u32 heaps, flags, fd, unused;
-    };
-    static const u32 system_heaps = [] {
-        Heap h[32]{};
-        Heaps q{32, 0, reinterpret_cast<u64>(h), 0, 0};
-        u32 r = 0;
-        if (ioctl(ion, _IOWR('I', 8, Heaps), &q) == 0)
-            for (u32 i = 0; i < std::min(q.count, 32u); ++i)
-                if (h[i].type == 0 && h[i].id < 32) r |= 1u << h[i].id;
-        return r;
-    }();
-    Request r{size, system_heaps, cached ? 1u : 0u, 0, 0};
-    if (!system_heaps || ioctl(ion, _IOWR('I', 0, Request), &r) != 0) return -1;
-    return int(r.fd);
-}
 #endif
 
 #ifdef __ANDROID__
@@ -1559,14 +1526,23 @@ void only_read(dxbc::Key& key, const Variant& v) {
     });
 }
 
-VkShaderModule module_of(const std::vector<u32>& spirv) {
-    if (const char* to = getenv("POCKETNT_GPU_SPIRV")) {  // for looking at them
+spirv::Modules g_modules;
+VkShaderModule module_of(const std::vector<u32>& said) {
+    std::vector<u32> spirv = said;
+    if (const char* to = getenv("POCKETNT_GPU_SPIRV")) {  // for looking at them, and for trying another in its place: number.use
         static int n = 0;
-        if (FILE* f = fopen((std::string(to) + "/" + std::to_string(n++) + ".spv").c_str(), "wb")) fwrite(spirv.data(), 4, spirv.size(), f), fclose(f);
+        const std::string name = std::string(to) + "/" + std::to_string(n++);
+        if (FILE* f = fopen((name + ".spv").c_str(), "wb")) fwrite(spirv.data(), 4, spirv.size(), f), fclose(f);
+        if (FILE* f = fopen((name + ".use").c_str(), "rb")) {
+            spirv.resize(1 << 20);
+            spirv.resize(fread(spirv.data(), 4, spirv.size(), f));
+            fclose(f);
+        }
     }
     VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spirv.size() * 4, spirv.data()};
     VkShaderModule m;
     VK(vkCreateShaderModule(g_dev, &mi, nullptr, &m));
+    if (g_props.vendorID == spirv::kPowerVR) g_modules.add(m, spirv.data(), spirv.size());
     return m;
 }
 
@@ -1630,8 +1606,43 @@ struct BytesHash {
     size_t operator()(const Bytes& k) const { return hash(k.b.data(), k.b.size()); }
 };
 VkPipelineCache g_cache;
+
+// A driver that fails without a reason gets the shaders once more in other words (spirv.hpp).
+template <class Make>
+VkResult once_more(VkResult r, const VkPipelineShaderStageCreateInfo* stages, u32 count, Make make) {
+    if (r != VK_ERROR_UNKNOWN) return r;
+    r = g_modules.again(r, stages, count, [](const spirv::Code& code) {
+        VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, code.size() * 4, code.data()};
+        VkShaderModule m{};
+        return vkCreateShaderModule(g_dev, &mi, nullptr, &m) == VK_SUCCESS ? m : VkShaderModule{};
+    }, [](VkShaderModule m) { vkDestroyShaderModule(g_dev, m, nullptr); }, make);
+    if (r == VK_SUCCESS) log("[gpu] the driver took a pipeline only in other words");
+    return r;
+}
+VkResult make_pipeline(const VkComputePipelineCreateInfo& ci, VkPipeline* out) {
+    return once_more(vkCreateComputePipelines(g_dev, g_cache, 1, &ci, nullptr, out), &ci.stage, 1, [&](const VkPipelineShaderStageCreateInfo* s) {
+        VkComputePipelineCreateInfo other = ci;
+        other.stage = *s;
+        return vkCreateComputePipelines(g_dev, g_cache, 1, &other, nullptr, out);
+    });
+}
+VkResult make_pipeline(const VkGraphicsPipelineCreateInfo& gi, VkPipeline* out) {
+    return once_more(vkCreateGraphicsPipelines(g_dev, g_cache, 1, &gi, nullptr, out), gi.pStages, gi.stageCount, [&](const VkPipelineShaderStageCreateInfo* s) {
+        VkGraphicsPipelineCreateInfo other = gi;
+        other.pStages = s;
+        return vkCreateGraphicsPipelines(g_dev, g_cache, 1, &other, nullptr, out);
+    });
+}
+
 u32 g_cache_new = 0;
 constexpr size_t kMaxPipelineCacheBytes = 64u << 20;
+// On a Mac nothing is kept for the next time: MoltenVK would compile all of it again before the first picture, which takes 10 seconds
+// if macOS no longer has the results. macOS keeps them by itself, and a program needs few of them.
+#ifdef __APPLE__
+constexpr bool kKeepPipelines = false;
+#else
+constexpr bool kKeepPipelines = true;
+#endif
 
 std::string pipeline_cache_path() {
     if (const char* env = getenv("POCKETNT_GPU_CACHE"); env && *env) return env;
@@ -1711,7 +1722,7 @@ struct Compiling {
 void init_pipeline_cache() {
     std::vector<u8> initial;
     const std::string path = pipeline_cache_path();
-    if (FILE* f = fopen(path.c_str(), "rb")) {
+    if (FILE* f = kKeepPipelines ? fopen(path.c_str(), "rb") : nullptr) {
         fseek(f, 0, SEEK_END);
         const long sz = ftell(f);
         if (sz >= 32 && static_cast<size_t>(sz) <= kMaxPipelineCacheBytes) {
@@ -1738,7 +1749,7 @@ void init_pipeline_cache() {
 }
 
 void save_pipeline_cache() {
-    if (!g_cache || g_cache_new == 0) return;
+    if (!kKeepPipelines || !g_cache || g_cache_new == 0) return;
     size_t sz = 0;
     if (vkGetPipelineCacheData(g_dev, g_cache, &sz, nullptr) != VK_SUCCESS || sz < 32 || sz > kMaxPipelineCacheBytes) {
         g_cache_new = 0;
@@ -1901,7 +1912,7 @@ Merged* merged(Shader* vertex, Shader* geometry, dxbc::Key* keys, u32 layout, u3
         VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, m.vertex.module, "main", nullptr};
         ci.layout = m.pipeline_layout;
-        if (VkResult r = vkCreateComputePipelines(g_dev, g_cache, 1, &ci, nullptr, &m.pipeline)) {
+        if (VkResult r = make_pipeline(ci, &m.pipeline)) {
             log("[gpu] a pipeline for stream output cannot be made (%d)", r);
             return nullptr;
         }
@@ -2160,7 +2171,7 @@ Pipeline make_pipeline(const PipelineKey& k) {
     }
     Compiling now{k.stage[0], k.stage[1], k.stage[2], k.stage[3], k.stage[4]};
     if (!now.may) return p;
-    if (VkResult r = vkCreateGraphicsPipelines(g_dev, g_cache, 1, &gi, nullptr, &p.pipeline)) {
+    if (VkResult r = make_pipeline(gi, &p.pipeline)) {
         log("[gpu] a pipeline cannot be made (%d)", r);
         p.pipeline = {};
     } else {
@@ -2180,7 +2191,7 @@ Pipeline& compute_pipeline(Variant* v) {
         ci.layout = p.layout;
         Compiling now{v};
         if (!now.may) return p;
-        if (VkResult r = vkCreateComputePipelines(g_dev, g_cache, 1, &ci, nullptr, &p.pipeline)) log("[gpu] a compute pipeline cannot be made (%d)", r);
+        if (VkResult r = make_pipeline(ci, &p.pipeline)) log("[gpu] a compute pipeline cannot be made (%d)", r);
         else ++g_cache_new;
     }
     return p;
@@ -4045,7 +4056,10 @@ void run(const Command* c) {
         touch_all();
         break;
     }
-    case Op::Present: present(as<PresentCmd>(c)); break;
+    case Op::Present:
+        drain_direct_retired();  // also where no frame ever went to the images that were made
+        present(as<PresentCmd>(c));
+        break;
     case Op::DirectPresent: direct_present(as<DirectPresentCmd>(c)); break;
 
     case Op::CreateImage: create_image(as<ImageCmd>(c)); break;
@@ -4518,6 +4532,50 @@ void run(const Command* c) {
     }
 }
 
+// For who works on this: POCKETNT_GPU_STEPS names a directory. Each thing that is drawn or computed is waited for, and the shaders of the last
+// one are there, for when the GPU stops.
+const char* g_steps = nullptr;
+void step(const Command& c) {
+    static int n = 0;
+    const bool computes = c.op == Op::Dispatch || c.op == Op::DispatchIndirect;
+    if (!computes && c.op != Op::Draw && c.op != Op::DrawIndexed && c.op != Op::DrawIndirect && c.op != Op::DrawAuto) return;
+    auto file = [](const std::string& name, const void* p, size_t size) {
+        if (FILE* f = fopen((std::string(g_steps) + "/" + name).c_str(), "wb")) fwrite(p, 1, size, f), fclose(f);
+    };
+    std::string t = std::to_string(++n) + (computes ? " computes" : " draws");
+    for (int i = 0; i < 6; ++i) {
+        const Shader* s = g_ctx ? g_shaders.get(g_ctx->stage[i].shader) : nullptr;
+        if (!s || computes != (i == 5)) { file("stage" + std::to_string(i), "", 0); continue; }
+        file("stage" + std::to_string(i), s->code.data(), s->code.size() * 4);
+        t += ", stage " + std::to_string(i) + ": " + std::to_string(s->code.size() * 4) + " bytes";
+    }
+    const auto& d = reinterpret_cast<const DrawCmd&>(c);
+    t += std::string(", primitives ") + std::to_string(g_ctx ? g_ctx->topology : 0) + (c.op == Op::DrawIndexed ? ", by index" : "");
+    t += "; " + std::to_string(d.count) + " " + std::to_string(d.instances) + " " + std::to_string(d.start) + " " + std::to_string(d.base) + " " + std::to_string(d.first_instance) + "\n";
+    if (g_ctx && !computes) {
+        // And what it draws with: where to, how blended, and the vertex shader's constants.
+        const Context& x = *g_ctx;
+        char line[256];
+        auto say = [&](const char* form, auto... a) { snprintf(line, sizeof line, form, a...), t += line; };
+        say("command %u, layout %u, blend %u, depth state %u, raster %u\n", u32(c.op), x.layout, x.blend, x.depth, x.raster);
+        for (u32 i : {x.targets.target[0], x.targets.target[1], x.targets.depth})
+            if (const View* v = g_views.get(i)) say("target %u: format %d, %u by %u, %u samples\n", i, int(v->format), v->width, v->height, v->samples);
+        const float* v = x.viewports.v[0];
+        const int32_t* r = x.scissors.r[0];
+        say("%u viewports: %g %g %g %g %g %g; %u scissors: %d %d %d %d\n", x.viewports.count, v[0], v[1], v[2], v[3], v[4], v[5], x.scissors.count, r[0], r[1], r[2], r[3]);
+        for (u32 i = 0; i < 16; ++i) {
+            const Buffer* b = g_buffers.get(x.stage[0].constants[i]);
+            if (!b) continue;
+            say("constants %u: %u bytes from %u", i, b->size, x.stage[0].constants_at[i]);
+            const float* p = reinterpret_cast<const float*>(static_cast<const u8*>(g_arenas[b->at.arena].map) + b->at.offset + x.stage[0].constants_at[i]);
+            for (u32 k = 0; k < 64 && x.stage[0].constants_at[i] + k * 4 < b->size; ++k) say(k % 4 ? " %g" : "\n    %g", p[k]);
+            t += "\n";
+        }
+    }
+    file("step.txt", t.data(), t.size());
+    flush_and_wait();
+}
+
 [[noreturn]] void ring_loop() {
     u32 tail = g_header->tail;
     auto asked = [] { return __atomic_load_n(&g_header->direct_want, __ATOMIC_ACQUIRE) != g_header->direct_have; };
@@ -4553,6 +4611,7 @@ void run(const Command* c) {
             if (g_verbose) log("[gpu] command %u, %u bytes", u32(c->op), c->size);
             const auto op = c->op;
             run(c);
+            if (g_steps) step(*c);
             tail += c->size;
             __atomic_store_n(&g_header->tail, tail, __ATOMIC_RELEASE);
             if (op == Op::Flush && asked()) break;  // between two submissions, however many wait
@@ -4756,17 +4815,41 @@ static DeviceInfo query_device_info() {
 #if !defined(__ANDROID__) && !defined(__APPLE__)
     // On a phone the app has tried the driver before it gave this program to Windows; on a computer with Linux this is where it is
     // tried, in a process of its own, since a driver may crash. Without one that is good enough Windows draws with WARP.
+    signal(SIGCHLD, SIG_DFL);  // the kernel's spawner ignores it, and this inherits that: nobody would learn how the child ended
+    int ends[2];
+    if (pipe2(ends, O_CLOEXEC)) return out;
     const pid_t child = fork();
     if (!child) {
-        const int null = open("/dev/null", O_WRONLY);
-        dup2(null, 1);
-        dup2(null, 2);
+        dup2(ends[1], 1);
+        dup2(ends[1], 2);
         g_probe = true;
         probe();
     }
+    close(ends[1]);
+    std::string said;  // at most its end
+    char part[1024];
+    for (ssize_t n; child > 0 && ((n = read(ends[0], part, sizeof part)) > 0 || (n < 0 && errno == EINTR));) {
+        if (n > 0) said.append(part, size_t(n));
+        if (said.size() > 8192) said.erase(0, said.size() - 8192);
+    }
+    close(ends[0]);
     int status = 0;
-    while (child > 0 && waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-    if (child < 0 || !WIFEXITED(status) || WEXITSTATUS(status)) return out;
+    pid_t ended = -1;
+    while (child > 0 && (ended = waitpid(child, &status, 0)) < 0 && errno == EINTR) {}
+    if (ended < 0 || !WIFEXITED(status) || WEXITSTATUS(status)) {
+        // The reason first: what the probe ended with, or the signal. Then the rest of what it said.
+        std::string why = ended > 0 && WIFSIGNALED(status) ? "the driver ended with signal " + std::to_string(WTERMSIG(status)) : "", rest;
+        for (size_t at = 0; at < said.size();) {
+            const size_t end = std::min(said.find('\n', at), said.size());
+            std::string line = said.substr(at, end - at);
+            at = end + 1;
+            if (line.starts_with("no: ")) why = line.substr(4);
+            else if (!line.empty()) rest += "\n" + (line.starts_with("[gpu] ") ? line.substr(6) : line);
+        }
+        copy_name(out.why, sizeof out.why, (why + rest).c_str());
+        return out;
+    }
+    out.older = said.find("[gpu] draws the older way") != said.npos;
 #endif
 #ifdef __ANDROID__
     if (!pnt_vk_loader::init(false, pnt_vk_loader::Use::Ask)) return out;
@@ -5030,7 +5113,7 @@ static DeviceInfo query_device_info() {
         seen(value, "shared memory is not the same on both sides");
     }
     begin();
-    if (!draws_right()) {
+    if ((lacks("newer") && !g_old) || !draws_right()) {
         if (g_old) die("nothing is drawn right");
         // Once more without the newer ways to draw. The app has Windows' programs do the same when it reads this.
         setenv("POCKETNT_GPU_OLD", "1", 1);
@@ -5047,6 +5130,7 @@ static DeviceInfo query_device_info() {
 
 int main(int argc, char** argv) {
     g_verbose = getenv("POCKETNT_GPU_LOG") != nullptr;
+    g_steps = getenv("POCKETNT_GPU_STEPS");
 #ifdef __APPLE__
     g_self = argv[0];
     setenv("MVK_CONFIG_LOG_LEVEL", g_verbose ? "3" : "1", 0);  // MoltenVK tells of itself otherwise

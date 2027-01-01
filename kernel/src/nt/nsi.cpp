@@ -79,10 +79,11 @@ void find_gateway_v4(std::vector<Interface>& all) {
     if (::send(nl, &req, req.h.nlmsg_len, 0) > 0) {
         ssize_t n = ::recv(nl, buf, sizeof buf, 0);
         auto* h = reinterpret_cast<nlmsghdr*>(buf);
-        if (n > 0 && h->nlmsg_type == RTM_NEWROUTE) {
+        if (n >= static_cast<ssize_t>(NLMSG_HDRLEN) && NLMSG_OK(h, n) && h->nlmsg_type == RTM_NEWROUTE) {
             int left = static_cast<int>(RTM_PAYLOAD(h));
-            for (rtattr* t = RTM_RTA(NLMSG_DATA(h)); RTA_OK(t, left); t = RTA_NEXT(t, left))
-                if (t->rta_type == RTA_GATEWAY && RTA_PAYLOAD(t) >= 4) std::memcpy(&out->gateway4, RTA_DATA(t), 4);
+            if (left > 0)
+                for (rtattr* t = RTM_RTA(NLMSG_DATA(h)); RTA_OK(t, left); t = RTA_NEXT(t, left))
+                    if (t->rta_type == RTA_GATEWAY && RTA_PAYLOAD(t) >= 4) std::memcpy(&out->gateway4, RTA_DATA(t), 4);
         }
     }
     ::close(nl);
@@ -134,10 +135,11 @@ void find_gateway_v6(std::vector<Interface>& all) {
     if (::send(nl, &req, req.h.nlmsg_len, 0) > 0) {
         ssize_t n = ::recv(nl, buf, sizeof buf, 0);
         auto* h = reinterpret_cast<nlmsghdr*>(buf);
-        if (n > 0 && h->nlmsg_type == RTM_NEWROUTE) {
+        if (n >= static_cast<ssize_t>(NLMSG_HDRLEN) && NLMSG_OK(h, n) && h->nlmsg_type == RTM_NEWROUTE) {
             int left = static_cast<int>(RTM_PAYLOAD(h));
-            for (rtattr* t = RTM_RTA(NLMSG_DATA(h)); RTA_OK(t, left); t = RTA_NEXT(t, left))
-                if (t->rta_type == RTA_GATEWAY && RTA_PAYLOAD(t) >= 16) std::memcpy(out->gateway6_addr, RTA_DATA(t), 16);
+            if (left > 0)
+                for (rtattr* t = RTM_RTA(NLMSG_DATA(h)); RTA_OK(t, left); t = RTA_NEXT(t, left))
+                    if (t->rta_type == RTA_GATEWAY && RTA_PAYLOAD(t) >= 16) std::memcpy(out->gateway6_addr, RTA_DATA(t), 16);
         }
     }
     ::close(nl);
@@ -175,12 +177,14 @@ rtnl_link_stats64 traffic(u32 index, bool& ok) {
     if (::send(nl, &req, req.h.nlmsg_len, 0) > 0) {
         ssize_t n = ::recv(nl, buf, sizeof buf, 0);
         auto* h = reinterpret_cast<nlmsghdr*>(buf);
-        if (n > 0 && h->nlmsg_type == RTM_NEWSTATS) {
+        if (n >= static_cast<ssize_t>(NLMSG_HDRLEN) && NLMSG_OK(h, n) && h->nlmsg_type == RTM_NEWSTATS) {
             ok = true;
             int left = static_cast<int>(NLMSG_PAYLOAD(h, sizeof(if_stats_msg)));
-            auto* t = reinterpret_cast<rtattr*>(static_cast<char*>(NLMSG_DATA(h)) + NLMSG_ALIGN(sizeof(if_stats_msg)));
-            for (; RTA_OK(t, left); t = RTA_NEXT(t, left))
-                if (t->rta_type == IFLA_STATS_LINK_64) std::memcpy(&all, RTA_DATA(t), std::min<size_t>(sizeof all, RTA_PAYLOAD(t)));
+            if (left > 0) {
+                auto* t = reinterpret_cast<rtattr*>(static_cast<char*>(NLMSG_DATA(h)) + NLMSG_ALIGN(sizeof(if_stats_msg)));
+                for (; RTA_OK(t, left); t = RTA_NEXT(t, left))
+                    if (t->rta_type == IFLA_STATS_LINK_64) std::memcpy(&all, RTA_DATA(t), std::min<size_t>(sizeof all, RTA_PAYLOAD(t)));
+            }
         }
     }
     ::close(nl);
@@ -695,6 +699,7 @@ NTSTATUS nsi_ioctl(u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u64& info
         }
         case 0x12001B: {  // the whole table
             if (!q.has(0x70)) return st::INVALID_PARAMETER;
+            if ((module == MOD_IPV4 || module == MOD_IPV6) && table == 7) reg_add_adapters();  // who sees a new one looks for its keys next
             u64 room = q.word(0x68);
             bool any = false;
             for (int k = 0; k < 4; ++k) {
@@ -768,8 +773,9 @@ void network_changed(u64 network) {
             std::sort(now[t][v6].begin(), now[t][v6].end());
             same &= now[t][v6] == before[t][v6];
         }
-    const auto all_ifaces = interfaces();
-    if (!same || other || first) reg_network_interfaces(all_ifaces);
+    // Note: network_changed() runs in the session host, which has no registry (g_root == nullptr).
+    // Adapter registry keys (Tcpip/Tcpip6 NameServer) are registered inside guest processes by
+    // reg_add_adapters() when table 7 is queried (and woken up via display().networks below).
     // Another Wi-Fi may well give the same address: then everything has gone and come.
     const bool all = same && other;
     int told = 0;
@@ -787,6 +793,7 @@ void network_changed(u64 network) {
             was = std::move(is);
         }
     if (same && !other && !first) return;
+    const auto all_ifaces = interfaces();
     // For the logs that people send: what there is, without an address.
     for (const Interface& i : all_ifaces) {
         const auto six = std::count_if(i.addresses.begin(), i.addresses.end(), [](auto& a) { return a.a.sin6_family == AF_INET6; });

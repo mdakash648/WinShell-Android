@@ -35,10 +35,15 @@
 #include "dxgk.hpp"
 #include "gpu.hpp"
 #include "vulkan.hpp"
+#include "video.hpp"
 #include "draw.hpp"
 #include "internal.hpp"
 #include "win32k.hpp"
 #include "window.hpp"
+
+#ifndef __ANDROID__
+#define pthread_cond_timedwait_monotonic_np(clock, mutex, abstime) pthread_cond_clockwait(clock, mutex, CLOCK_MONOTONIC, abstime)
+#endif
 
 namespace pn::win32k {
 
@@ -102,7 +107,7 @@ u64 memory_aside() {
             if (h.flags & 1) most = std::max(most, h.size);  // VK_MEMORY_HEAP_DEVICE_LOCAL_BIT
         if (most) return most & ~u64{0xFFFFF};
     }
-    return std::min<u64>(host_memory().total / 8, 1ull << 30) & ~u64{0xFFFFF};
+    return std::min<u64>(host_memory().total / 4, 4ull << 30) & ~u64{0xFFFFF};
 }
 
 void put(u64 at, std::u16string_view v) {
@@ -406,7 +411,11 @@ NTSYS(NtGdiDdDDIQueryAdapterInfo) {
                     if (nt_success(resolve_nt_path(u"\\??\\C:\\Windows\\System32\\pntvk.json", rp)) && rp.exists)
                         return answer_multi(u"C:\\Windows\\System32\\pntvk.json");
                 }
-                // VulkanDriverNameWow is intentionally omitted until 32-bit x86 pntvk32.dll is stable.
+                if (want == u"VULKANDRIVERNAMEWOW") {
+                    ResolvedPath rp;
+                    if (nt_success(resolve_nt_path(u"\\??\\C:\\Windows\\SysWOW64\\pntvk.json", rp)) && rp.exists)
+                        return answer_multi(u"C:\\Windows\\SysWOW64\\pntvk.json");
+                }
             }
         }
         *gp<u32>(data + 0x218) = 0;
@@ -1185,11 +1194,12 @@ u32 frames_shown(u32 limit) {
 // before it. Such a service has a DC among its arguments, those of user32 that draw may have a window instead: the frame's window,
 // one inside it, or one around it that draws over its children. Other windows are drawn on without a wait.
 bool frame_coming(Call& c, const char* service) {
-    if (service && display().direct_flip.hwnd && (!std::strcmp(service, "NtGdiBitBlt") || !std::strcmp(service, "NtGdiStretchBlt"))) {
+    const bool prints = service && !std::strcmp(service, "NtUserPrintWindow");
+    if (service && display().direct_flip.hwnd && (prints || !std::strcmp(service, "NtGdiBitBlt") || !std::strcmp(service, "NtGdiStretchBlt"))) {
         // From the screen, or from a window of another program: its frame may be with the display only.
-        const auto from = gdi_get_as<Dc>(c.arg(5), GDI_DC);
-        bool reads = from && from->surface && from->surface->external;
-        if (Window* const w = reads && from->hwnd ? window(from->hwnd) : nullptr; w && w != desktop()) {
+        const auto from = prints ? nullptr : gdi_get_as<Dc>(c.arg(5), GDI_DC);
+        bool reads = prints ? window(c.arg(0)) != nullptr : from && from->surface && from->surface->external;
+        if (Window* const w = !reads ? nullptr : window(prints ? c.arg(0) : from->hwnd); w && w != desktop()) {
             Window* shown = window(display().direct_flip.hwnd);
             while (shown && shown != w) shown = shown->parent();
             reads = shown;
@@ -1332,7 +1342,7 @@ NTSYS(NtGdiDdDDIPresent) {
                            from.left == 0 && from.top == 0 &&
                            from.width() == static_cast<i32>(a.width) && from.height() == static_cast<i32>(a.height);
     if (direct_ok) gpu_direct_ensure(a.width, a.height, w->hwnd);
-    else if (gpu) gpu_direct_disable();
+    else if (gpu) gpu_direct_disable(a.width, a.height, w->hwnd);
 
     auto b = std::make_shared<Bitmap>();
     b->width = static_cast<i32>(a.width);
@@ -1343,10 +1353,11 @@ NTSYS(NtGdiDdDDIPresent) {
     if (beside.right > to.right || beside.bottom > to.bottom)
         for (u32 i = 0; i < 3; ++i) color = color << 8 | static_cast<u32>(std::clamp(gp<float>(p + 0x1E4)[i], 0.0f, 1.0f) * 255 + 0.5f);
     // By value: a frame that comes later is shown after this call has returned. src keeps its memory until then.
-    auto show = [src, b, hwnd = w->hwnd, to, from, beside, color, rgba = rgba || was_direct] {
+    auto show = [src, b, hwnd = w->hwnd, to, from, beside, color, rgba = rgba || was_direct, flips = *gp<u32>(p + 0x168) == 2] {
         UserGuard lock;
         Window* w = window(hwnd);
         if (!w) return;  // closed meanwhile
+        if (flips) ++w->flips;
         u64 h = window_dc(w, false);
         if (auto d = dc_get(h)) {
             put_frame(*d, to, *b, from, rgba);
@@ -1402,6 +1413,21 @@ NTSYS(NtGdiDdDDIGetScanLine) {
     return st::SUCCESS;
 }
 
+// D3DKMT_QUERYCLOCKCALIBRATION {hAdapter, node, physical adapter, DXGK_GPUCLOCKDATA {frequency, GPU's counter, processor's
+// counter, flags} @0xC, packed}: Direct3D 12 asks it for ID3D12CommandQueue::GetTimestampFrequency and GetClockCalibration,
+// and programs that measure how long the GPU takes, as wgpu's, end where these fail. Direct3D 12 is drawn by WARP, whose
+// timestamp queries give the processor's performance counter: the GPU's clock is that counter.
+NTSYS(NtGdiDdDDIQueryClockCalibration) {
+    u64 p = c.arg(0);
+    if (!p || !is_adapter(*gp<u32>(p))) return st::INVALID_PARAMETER;
+    const u64 now = performance_counter();
+    *gp<u64>(p + 0xC) = performance_frequency();
+    *gp<u64>(p + 0x14) = now;
+    *gp<u64>(p + 0x1C) = now;
+    *gp<u32>(p + 0x24) = 0;
+    return st::SUCCESS;
+}
+
 // D3DKMT_WAITFORVERTICALBLANKEVENT {hAdapter, hDevice, source}: browsers begin a picture when this returns. Where it
 // fails they sleep instead, after the work is done, and miss every other picture.
 NTSYS(NtGdiDdDDIWaitForVerticalBlankEvent) {
@@ -1418,7 +1444,8 @@ NTSYS(NtGdiDdDDICreateDCFromMemory) {
     u64 p = c.arg(0);
     if (!p || !*gp<u64>(p)) return st::INVALID_PARAMETER;
     u32 format = *gp<u32>(p + 8);
-    if (format != 21 && format != 22) {  // A8R8G8B8, X8R8G8B8
+    const bool deep = format == 21 || format == 22;  // A8R8G8B8, X8R8G8B8; the others are R5G6B5, X1R5G5B5 and A1R5G5B5
+    if (!deep && (format < 23 || format > 25)) {
         PN_INFO("[dxgk] a DC on format %u is not supported", format);
         return st::INVALID_PARAMETER;
     }
@@ -1427,7 +1454,14 @@ NTSYS(NtGdiDdDDICreateDCFromMemory) {
     b->height = gp<i32>(p + 0xC)[1];
     b->dib_bits = *gp<u64>(p);
     b->dib_stride = gp<u32>(p + 0xC)[2];
-    if (b->width <= 0 || b->height <= 0 || b->dib_stride < u32(b->width) * 4) return st::INVALID_PARAMETER;
+    if (b->width <= 0 || b->height <= 0 || b->dib_stride / (deep ? 4 : 2) < u32(b->width)) return st::INVALID_PARAMETER;
+    if (!deep) {
+        b->bpp = 16;
+        if (format == 23) b->masks[0] = 0xF800, b->masks[1] = 0x7E0;
+        b->keeps = format == 25;
+        b->shadow = true;
+        b->pixels = Pixels(size_t(b->width) * b->height);
+    }
     *gp<u64>(p + 0x30) = gdi_insert(b);
     *gp<u64>(p + 0x28) = new_dc(b, true)->handle;
     return st::SUCCESS;
@@ -1488,6 +1522,7 @@ NTSYS(NtGdiDdDDIEscape) {
     if (!p) return st::INVALID_PARAMETER;
     u64 data = *gp<u64>(p + 0x10);
     u32 size = *gp<u32>(p + 0x18), code = gp<u32>(p)[2] == 0 && data && size >= 4 ? *gp<u32>(data) : ~0u;
+    if (*gp<u32>(p) == kGpu && code == ::pntvideo::kMagic) return video_escape(data, size);
     if (code == 0xC) {
         if (auto o = find(*gp<u32>(p + 0x1C), Object::Context)) {
             commands_done(o);
@@ -1557,6 +1592,7 @@ GpuProcessStats* find_or_add_proc_locked(GpuSessionStats& st, u32 pid) {
 }  // namespace
 
 bool gpu_enabled() { return have_gpu(); }
+u64 gpu_dedicated_memory() { return memory_aside(); }
 u32 gpu_luid_low() { return kGpuLuidLow; }
 u32 gpu_luid_high() { return kLuidHigh; }
 
@@ -1595,6 +1631,7 @@ void gpu_stats_add_time(u32 pid, u32 engine, u64 time_100ns) {
 }
 
 void gpu_stats_process_gone(u32 pid) {
+    if (pid && pid == current_pid()) video_shutdown();
     if (!pid || !session_has(SLOT_GPU_STATS)) return;
     GpuSessionStats& st = gpu_stats();
     st.lock.lock();
@@ -1619,5 +1656,7 @@ std::vector<GpuProcessStats> gpu_stats_snapshot() {
     st.lock.unlock();
     return out;
 }
+
+NTSYS(NtGdiDdDDISetContextInProcessSchedulingPriority) { return st::SUCCESS; }
 
 }  // namespace pn::win32k

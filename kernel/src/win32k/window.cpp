@@ -284,7 +284,18 @@ Window* Window::top() {
 bool Window::layer() const {
     constexpr u32 kLayered = 0x80000 /*WS_EX_LAYERED*/, kNoBitmap = 0x200000 /*WS_EX_NOREDIRECTIONBITMAP*/;
     const Window* p = parent();
-    return p && p->top_level() && (exstyle() & (kLayered | kNoBitmap)) == kLayered && (p->exstyle() & kNoBitmap);
+    if (!p) return false;
+    // The icon layer and the layers of Windows 11 24H2's desktop: a layered child of the window that has no bitmap of its own.
+    if (p->top_level() && (p->exstyle() & kNoBitmap) && (exstyle() & (kLayered | kNoBitmap)) == kLayered) return true;
+    if (exstyle() & kNoBitmap) return false;  // it has visuals, not a picture of its own
+    const bool progman = p->cls && str(p->cls->name) == u"Progman" && p->top_level();
+    // Another program's window on the desktop itself, or in the WorkerW the shell makes for the wallpaper behind the icons. Before
+    // Windows 11 24H2 such a program would have set a window of its own below them; here the shell's WorkerW holds it. It draws with
+    // a picture of its own, even when it is not a WS_EX_LAYERED window: the desktop's icon layer lets the background through.
+    if (progman && pid != p->pid) return true;
+    const Window* shell = p->parent();
+    return p->cls && str(p->cls->name) == u"WorkerW" && shell && shell->cls && str(shell->cls->name) == u"Progman" &&
+           p->pid == shell->pid && pid != p->pid;
 }
 
 Window* Window::canvas() {
@@ -1017,7 +1028,6 @@ void thread_gone(u32 tid) {
         if (Window* w = at(p); w && w->tid == tid) mine.push_back(w);
     for (Window* w : mine) reap(w);
     std::erase_if(state().hot_keys, [&](auto& k) { return k.tid == tid; });
-    raw_gone(tid);
     if (Input& in = input_state(); in.clip_tid == tid) in.clip_tid = 0;
     queue_gone(tid);
     hooks_gone(tid);
@@ -1194,6 +1204,12 @@ static bool fit_view(Window* w, const Window* view, Rect& r) {
     if (x == r.left && y == r.top && cx == r.width() && cy == r.height()) return false;
     r = Rect{x, y, x + cx, y + cy};
     return true;
+}
+
+// What the program draws is just the screen: a game in full screen. Its frame, if any, is outside on purpose.
+bool fills_screen(Window* w) {
+    const Rect c = w->client(), s = desktop()->rect();
+    return w->top_level() && !w->view_w && c.left == s.left && c.top == s.top && c.right == s.right && c.bottom == s.bottom;
 }
 
 // Programs open their windows as large as suits a monitor. On a phone, above all upright and with everything drawn large, the

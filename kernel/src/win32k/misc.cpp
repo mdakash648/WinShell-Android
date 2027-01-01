@@ -10,6 +10,7 @@
 #include "../nt/devices.hpp"
 #include "../log.hpp"
 #include "../syscall.hpp"
+#include "../vm.hpp"
 #include "draw.hpp"
 #include "refresh.hpp"
 #include "window.hpp"
@@ -31,6 +32,14 @@ NTSYS(NtUserGetDpiForMonitor) {
 // NtGdiGetCurrentDpiInfo(hmonitor, info): shcore reads the scale of the monitor from it, in percent
 NTSYS(NtGdiGetCurrentDpiInfo) {
     if (!c.arg(1)) return 0;
+    std::memset(gp<void>(c.arg(1)), 0, 12);
+    *gp<u32>(c.arg(1) + 8) = system_dpi() * 100 / 96;
+    return 1;
+}
+
+// NtUserGetCurrentDpiInfoForWindow(hwnd, info): same 12-byte DPI info structure as NtGdiGetCurrentDpiInfo.
+NTSYS(NtUserGetCurrentDpiInfoForWindow) {
+    if (!window(c.arg(0)) || !c.arg(1)) return 0;
     std::memset(gp<void>(c.arg(1)), 0, 12);
     *gp<u32>(c.arg(1) + 8) = system_dpi() * 100 / 96;
     return 1;
@@ -132,30 +141,41 @@ NTSYS(NtUserBuildNameList) {
     return st::SUCCESS;
 }
 
-// NtUserGetObjectInformation(h, index, buffer, length, *needed): UOI_NAME 2, UOI_FLAGS 1, UOI_TYPE 3
+// NtUserGetObjectInformation(h, index, buffer, length, *needed): UOI_FLAGS 1, UOI_NAME 2, UOI_TYPE 3, UOI_IO 6.
+// Programs ask with no room first, and go by the error: WebRTC's screen capture ends the program if it is another one.
 NTSYS(NtUserGetObjectInformation) {
-    u64 h = c.arg(0);
-    u32 index = c.arg32(1), len = c.arg32(3);
-    u64 buf = c.arg(2), needed = c.arg(4);
-    std::u16string v;
+    const u64 h = c.arg(0), buf = c.arg(2), needed = c.arg(4);
+    const u32 index = c.arg32(1), len = c.arg32(3);
     Place place;
     if (!place_of(h, place)) return 0;
-    if (index == 1) {  // USEROBJECTFLAGS {fInherit, fReserved, dwFlags}
-        if (needed) *gp<u32>(needed) = 12;
-        if (len < 12) return 0;
-        gp<u32>(buf)[0] = 0;
-        gp<u32>(buf)[1] = 0;
-        gp<u32>(buf)[2] = h == kDesktopHandle || h == kWinStaHandle;  // WSF_VISIBLE / DF_ALLOWOTHERACCOUNTHOOK
+    const auto fail = [&](u32 error) { return set_last_error(c, error), 0; };
+    const auto answer = [&](const void* what, size_t bytes) -> u64 {
+        if (len >= bytes && !buf) return fail(998);  // ERROR_NOACCESS
+        if (needed) *gp<u32>(needed) = static_cast<u32>(bytes);
+        if (len < bytes) return fail(122);  // ERROR_INSUFFICIENT_BUFFER
+        std::memcpy(gp<void>(buf), what, bytes);
         return 1;
+    };
+    const auto text = [&](const std::u16string& v) { return answer(v.c_str(), (v.size() + 1) * 2); };
+    const auto refuse = [&](u32 error) {
+        if (needed) *gp<u32>(needed) = 0;
+        return fail(error);
+    };
+    switch (index) {
+        case 1: {  // USEROBJECTFLAGS {fInherit, fReserved, dwFlags: WSF_VISIBLE or DF_ALLOWOTHERACCOUNTHOOK}
+            const u32 flags[3] = {0, 0, h == kDesktopHandle || h == kWinStaHandle};
+            return answer(flags, sizeof flags);
+        }
+        case 2: return text(place.name);
+        case 3: return text(place.station ? u"WindowStation" : u"Desktop");
+        case 4: case 5: PN_INFO("[win32k] GetUserObjectInformation %u is not supported", index); return 0;  // UOI_USER_SID, UOI_HEAPSIZE
+        case 6: {  // whether it is the desktop that gets the person's input
+            if (place.station) return refuse(1);  // ERROR_INVALID_FUNCTION
+            const u32 input = h == kDesktopHandle;
+            return answer(&input, sizeof input);
+        }
     }
-    if (index == 2) v = place.name;
-    else if (index == 3) v = place.station ? u"WindowStation" : u"Desktop";
-    else return 0;
-    u32 bytes = static_cast<u32>((v.size() + 1) * 2);
-    if (needed) *gp<u32>(needed) = bytes;
-    if (len < bytes || !buf) return 0;
-    std::memcpy(gp<void>(buf), v.c_str(), bytes);
-    return 1;
+    return refuse(87);  // ERROR_INVALID_PARAMETER
 }
 
 // NtUserGetProcessUIContextInformation(hprocess, PROCESS_UICONTEXT_INFORMATION*)
@@ -462,6 +482,21 @@ NTSYS(NtUserWindowFromPoint) {
     return w ? w->hwnd : desktop()->hwnd;
 }
 NTSYS(NtUserWindowFromPhysicalPoint) { return sys_NtUserWindowFromPoint(c); }
+
+// Between a window's own coordinates and the screen's, (window, POINT*), changed where it is. They only differ for programs whose
+// window Windows enlarges for them, and here it does not. Explorer's ribbon places its menus with the first.
+static u64 same_point(Call& c) { return window(c.arg(0)) && c.arg(1); }
+NTSYS(NtUserLogicalToPerMonitorDPIPhysicalPoint) { return same_point(c); }
+NTSYS(NtUserPerMonitorDPIPhysicalToLogicalPoint) { return same_point(c); }
+NTSYS(NtUserLogicalToPhysicalPoint) { return same_point(c); }
+NTSYS(NtUserPhysicalToLogicalPoint) { return same_point(c); }
+
+// (window, monitor, without the taskbar, RECT*): the monitor as the window sees it. The ribbon keeps its menus within it.
+NTSYS(NtUserGetOwnerTransformedMonitorRect) {
+    if (!c.arg(3)) return 0;
+    *gp<Rect>(c.arg(3)) = c.arg32(2) ? work_area() : desktop()->rect();
+    return 1;
+}
 
 // NtUserChildWindowFromPointEx(parent, POINT client, flags): CWP_SKIPINVISIBLE 1, DISABLED 2, TRANSPARENT 4
 NTSYS(NtUserChildWindowFromPointEx) {
@@ -780,7 +815,7 @@ NTSYS(NtUserEnumDisplayDevices) {
     u32 cb = *gp<u32>(out);
     put_text(out + 4, monitor ? u"\\\\.\\DISPLAY1\\Monitor0" : u"\\\\.\\DISPLAY1", 32);
     std::u16string adapter = u"PocketNT Display";
-    std::u16string device_id = u"ROOT\\DISPLAY";
+    std::u16string device_id = u"ROOT\\BASICRENDER";
     std::u16string device_key;
     if (!monitor && gpu_enabled()) {
         if (const std::u16string name = host_gpu_name(); !name.empty()) adapter = name;
@@ -1032,7 +1067,33 @@ NTSYS(NtUserCreateActivationObject) {
     return 1;
 }
 NTSYS(NtUserEnableMouseInPointerForWindow) { return 1; }
+
+// Anchor and size are already in the guest's screen coordinates, including its DPI.
+NTSYS(NtUserCalculatePopupWindowPosition) {
+    if (c.arg(3)) return 0;  // Placement around an exclusion rectangle is not implemented.
+    auto& as = AddressSpace::get();
+    if (!as.readable(c.arg(0), sizeof(Point)) || !as.readable(c.arg(1), sizeof(Point)) ||
+        !as.writable(c.arg(4), sizeof(Rect))) return 0;
+    const Point anchor = *gp<Point>(c.arg(0)), size = *gp<Point>(c.arg(1));
+    if (size.x < 0 || size.y < 0) return 0;
+    const u32 flags = c.arg32(2);
+    const Rect work = work_area();
+    const bool in_work = anchor.x >= work.left && anchor.x < work.right && anchor.y >= work.top && anchor.y < work.bottom;
+    const Rect area = (flags & 0x10000) || in_work ? work : Rect{0, 0, screen_w(), screen_h()};  // TPM_WORKAREA
+    auto position = [](i64 p, i64 length, i64 lo, i64 hi, bool center, bool far) {
+        return std::clamp(p - (center ? length / 2 : far ? length : 0), lo, std::max(lo, hi - length));
+    };
+    const i64 x = position(anchor.x, size.x, area.left, area.right, flags & 4, flags & 8);
+    const i64 y = position(anchor.y, size.y, area.top, area.bottom, flags & 16, flags & 32);
+    *gp<Rect>(c.arg(4)) = {i32(x), i32(y), i32(x + size.x), i32(y + size.y)};
+    return 1;
+}
+
 NTSYS(NtUserDisableThreadIme) { return 1; }
+NTSYS(NtIsOneCoreTransformMode) { return 0; }
+NTSYS(NtUserSetCoreWindow) { return window(c.arg(0)) ? 1 : 0; }
+NTSYS(NtUserSetWindowFeedbackSetting) { return 1; }
+NTSYS(NtUserEnableResizeLayoutSynchronization) { return 1; }
 NTSYS(NtUserGetWindowDisplayAffinity) {
     if (!window(c.arg(0)) || !c.arg(1)) return 0;
     *gp<u32>(c.arg(1)) = 0;  // WDA_NONE

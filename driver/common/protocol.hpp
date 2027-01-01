@@ -51,6 +51,7 @@ struct Header {
     u64 timestamp_frequency;
     u8 formats[192];         // Features of each DXGI format
     u32 wireframe;           // it draws only the edges of triangles if told so
+    u32 loads;               // shaders can read what they write to whatever its format
     volatile u32 answers, answer;  // Remote: how many arenas were asked for and answered, and the number of the last one or 0
     // Frames that go to the display without a copy that the processor can read (DirectPresentCmd).
     volatile u32 direct_present;   // the GPU process can do it
@@ -58,6 +59,7 @@ struct Header {
     volatile u32 direct_width, direct_height;
     volatile u32 direct_want, direct_have;  // the kernel asks for a copy after all: of direct_read
     DirectFrame direct_read;
+    u32 older;  // the kernel, before it starts this: the driver draws right only without the newer ways (DeviceInfo)
 };
 enum Features : u8 { Sampled = 1, Target = 2, Blendable = 4, Depth = 8, Vertex = 16, Storage = 32, NoBuffers = 64, Filtered = 128 };
 
@@ -178,7 +180,7 @@ struct QueryResult {
 // over its output socket; it holds no pointers and is shared between Android and the kernel.
 struct DeviceInfo {
     static constexpr u32 kMagic = 0x494E4650;  // "PNFI"
-    static constexpr u32 kVersion = 1;
+    static constexpr u32 kVersion = 2;
     static constexpr u32 kMaxHeaps = 8;
     static constexpr u32 kHeapDeviceLocal = 1;  // VkMemoryHeap::flags
     static constexpr u32 kHeapMultiInstance = 2;
@@ -201,6 +203,8 @@ struct DeviceInfo {
         u32 flags = 0;
         u32 reserved = 0;
     } heaps[kMaxHeaps] = {};
+    u32 older = 0;        // it was tried, and draws right only without the newer ways
+    char why[1024] = {};  // not valid: what was wrong, and what was found
 };
 
 }  // namespace gpu

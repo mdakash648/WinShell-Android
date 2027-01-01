@@ -9,12 +9,14 @@
 
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <limits.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <netinet/udp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -28,6 +30,7 @@
 #include <functional>
 #include <list>
 #include <map>
+#include <utility>
 #include <vector>
 
 #include "../boot.hpp"
@@ -583,6 +586,7 @@ NTSTATUS receive(const Io& io, Receive rx, bool may_wait) {
         if (rx.control_len) m.msg_control = control, m.msg_controllen = sizeof control;
         ssize_t n;
         bool refused;
+        for (const auto& b : rx.b.v) about_to_write(reinterpret_cast<u64>(b.iov_base), b.iov_len);
         do {
             if (ep->came_back) n = -1, errno = std::exchange(ep->came_back, 0);
             else n = ::recvmsg(ep->fd, &m, MSG_DONTWAIT | (rx.flags & TDI_PEEK ? MSG_PEEK : 0) | (oob ? MSG_OOB : 0));

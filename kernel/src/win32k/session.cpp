@@ -46,6 +46,7 @@ struct Root {
     u64 id;
     u64 bump;
     Counter counter;
+    std::atomic<u32> processors;  // what the first process found, for all of them
     u64 bins[kBins];  // free blocks by size class, linked through their first word
     u64 slots[SLOT_COUNT];
 };
@@ -419,6 +420,7 @@ static void place_session() {
         g_session_base = at;
         if (try_map_session()) return;
         why = errno;
+        fprintf(stderr, "no session at %llx: %s\n", static_cast<unsigned long long>(at), strerror(why));
         say_whats_there();
     }
     fatal("cannot map the session: %s", strerror(why));
@@ -496,6 +498,12 @@ void session_init(int w, int h, const std::string& socket, const std::vector<std
     }
     // Serving: this process is the host, and programs are started from it.
     host_main(pfd[0], pfd[1], w, h, socket, kernel_args);
+}
+
+u32 session_processors(u32 found) {
+    u32 none = 0;
+    std::atomic<u32>& all = root()->processors;
+    return all.compare_exchange_strong(none, found) ? found : none;
 }
 
 void session_register() {
