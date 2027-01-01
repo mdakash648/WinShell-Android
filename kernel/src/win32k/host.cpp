@@ -1602,6 +1602,31 @@ void take_line(const std::string& line, Client* from = nullptr) {
         }
         return;
     }
+    if (line[0] == 'V') {
+        // Tab-separated live removable volume snapshot: V[\t<letter>\t<host_path>\t<label>]*
+        std::vector<std::string> fields;
+        for (size_t at = 1; at < line.size();) {
+            if (line[at] != '\t') break;
+            ++at;
+            const size_t next = line.find('\t', at);
+            fields.push_back(line.substr(at, next == std::string::npos ? next : next - at));
+            if (next == std::string::npos) break;
+            at = next;
+        }
+        if (line.size() > 1 && line[1] != '\t') return;
+        std::vector<Volume> vols;
+        for (size_t i = 0; i + 2 < fields.size(); i += 3) {
+            const std::string& l = fields[i];
+            const std::string& host = fields[i + 1];
+            const std::string& label = fields[i + 2];
+            if (l.size() != 1 || l[0] < 'E' || l[0] > 'X') continue;
+            if (host.empty() || host[0] != '/' || host.find('\0') != std::string::npos) continue;
+            if (host.find("/../") != std::string::npos || host.ends_with("/..")) continue;
+            vols.push_back(Volume{static_cast<char16_t>(l[0]), 0, host, widen(label), true, true, false});
+        }
+        set_dynamic_volumes(vols);
+        return;
+    }
     if (from && line[0] == 'o') {
         std::lock_guard lk(g_clients_mu);
         from->pending = line.substr(1);

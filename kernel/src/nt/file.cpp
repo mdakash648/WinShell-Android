@@ -86,7 +86,7 @@ static std::string final_path(const File& f) {
     snprintf(at, sizeof at, "/proc/self/fd/%d", f.fd);
     const ssize_t n = readlink(at, real, sizeof real);
     // The way to the drive may have links of the host's.
-    const Volume* v = volume_of(f.host_path);
+    const auto v = volume_of(f.host_path);
     const size_t skip = v ? v->host.size() : 0, rest = f.host_path.size() - skip;
     if (n >= static_cast<ssize_t>(rest) && f.host_path.compare(skip, rest, real + n - rest, rest) == 0) return f.host_path;
     return follow_links(f.host_path);
@@ -293,8 +293,9 @@ static NTSTATUS open_file(Call& c, u64 handle_out, u32 access, u64 attrs, u64 io
     bool exists = rp.exists || as_link;
     const bool to_dir = as_link ? link.directory : exists && S_ISDIR(sb.st_mode);
     u32 info = FILE_OPENED;
+    const auto vol = volume_of(rp.host);
     const bool drive = exists && !path.empty() && (rp.disk || path.back() == u':' || path.back() == u'}') &&
-                       volume_of(rp.host) && volume_of(rp.host)->host == rp.host;  // \\.\C:, a drive as a whole
+                       vol && vol->host == rp.host;  // \\.\C:, a drive as a whole
     // Write or append data, write attributes, delete, generic write, everything; or to make or empty a file.
     if (on_disc(rp.host) && !drive && ((access & 0x50010106) || (exists ? disposition != FILE_OPEN && disposition != FILE_OPEN_IF && disposition != FILE_CREATE
                                                                : disposition != FILE_OPEN && disposition != FILE_OVERWRITE)))
@@ -563,7 +564,7 @@ NTSYS(NtCancelIoFileEx) {
 // Programs compare what they learn of a file by its name with what they learn by a handle, to see that it is still the same one, and the
 // volume's number is part of both (Node.js' dev). So it is the same one everywhere.
 static u32 volume_serial(const std::string& host) {
-    const Volume* v = volume_of(host);
+    const auto v = volume_of(host);
     if (const auto disc = v && v->optical ? disc_info() : std::nullopt) return static_cast<u32>(disc->id >> 20);
     return 0x504E5431 + (v && v->letter != u'C' ? v->number : 0);
 }
@@ -1026,7 +1027,7 @@ NTSYS(NtQueryVolumeInformationFile) {
     u32 n = 0;
     switch (cls) {
         case 1: {  // FileFsVolumeInformation
-            const Volume* v = volume_of(f->host_path);
+            const auto v = volume_of(f->host_path);
             const auto disc = v && v->optical ? disc_info() : std::nullopt;
             std::u16string label = disc ? disc->label : v ? v->label : u"";
             n = 0x12 + static_cast<u32>(label.size() * 2);
@@ -1074,7 +1075,7 @@ NTSYS(NtQueryVolumeInformationFile) {
             if (len < n) return st::INFO_LENGTH_MISMATCH;
             u32 type = f->dev == Device::Disk ? 7 : f->dev == Device::Null ? 0x15 : f->dev == Device::Pipe || f->dev == Device::Afd ? 0x11 : 0x50;
             *gp<u32>(buf) = type;
-            const Volume* v = volume_of(f->host_path);
+            const auto v = volume_of(f->host_path);
             // FILE_DEVICE_IS_MOUNTED, FILE_REMOVABLE_MEDIA
             *gp<u32>(buf + 4) = f->dev != Device::Disk ? 0 : v && v->removable ? 0x21 : 0x20;
             if (f->dev == Device::Disk && v && v->optical) *gp<u32>(buf) = 2, *gp<u32>(buf + 4) = 0x23;  // FILE_DEVICE_CD_ROM, read-only
@@ -1470,7 +1471,7 @@ NTSYS(NtDeviceIoControlFile) {
         complete_io(c, c.arg(1), c.arg(4), st::SUCCESS, c.arg32(9));
         return st::SUCCESS;
     }
-    if (const Volume* v = whole_volume(*f)) {
+    if (const auto v = whole_volume(*f)) {
         s = volume_ioctl(c, f, *v);
         if (s != st::INVALID_DEVICE_REQUEST) return s;
     }
@@ -1621,7 +1622,7 @@ NTSYS(NtFsControlFile) {
             return s;
         }
     }
-    if (const Volume* v = whole_volume(*f)) {
+    if (const auto v = whole_volume(*f)) {
         s = volume_fsctl(c, f, *v);
         if (s != st::INVALID_DEVICE_REQUEST) return s;
     }

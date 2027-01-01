@@ -125,7 +125,7 @@ Descriptor default_descriptor(Account owner = Account::User) {
 
 // 0: neither, 1: the drive with Windows or a folder that Windows' setup makes there, 2: what is in such a folder.
 int system_place(const std::string& path) {
-    const std::string& c = volumes().front().host;
+    const std::string c = fs_root();
     if (path.compare(0, c.size(), c) != 0) return 0;
     if (path.size() <= c.size() + 1) return 1;
     if (path[c.size()] != '/') return 0;
@@ -155,7 +155,7 @@ Descriptor system_descriptor(int place, bool directory) {
 
 // A user's own folders: what a program writes there belongs to the user, SYSTEM and Administrators, as Windows' profile does.
 bool user_place(const std::string& path) {
-    const std::string& c = volumes().front().host;
+    const std::string c = fs_root();
     if (path.compare(0, c.size(), c) != 0 || path.size() <= c.size() + 1 || path[c.size()] != '/') return false;
     const size_t from = c.size() + 1, end = path.find('/', from);
     return !strcasecmp(path.substr(from, end == std::string::npos ? end : end - from).c_str(), "Users");

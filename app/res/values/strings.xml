@@ -161,7 +161,7 @@
     <string name="bar_usb_optical">USB optical drive</string>
     <string name="usb_none">No USB optical drive found.</string>
     <string name="usb_denied">USB permission was denied.</string>
-    <string name="usb_connected">USB drive connected as E: (%1$s).</string>
+    <string name="usb_connected">USB optical drive connected (%1$s).</string>
     <string name="usb_no_disc">Drive found (%1$s), waiting for a readable disc…</string>
     <string name="usb_again">Windows has to start again to see the drive. Save your work first.</string>
     <string name="usb_failed">Could not open the USB optical drive.</string>

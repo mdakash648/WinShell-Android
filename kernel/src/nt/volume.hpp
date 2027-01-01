@@ -2,6 +2,7 @@
 // that search by name and count what fills a disk ask for these instead of going through every folder.
 #pragma once
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "../file.hpp"
@@ -13,7 +14,7 @@ struct Volume;
 
 void journal_init(const std::string& root);
 // The volume that was opened as a whole, not just its root directory. Not for the drive with a disc.
-const Volume* whole_volume(const File& f);
+std::optional<Volume> whole_volume(const File& f);
 // Both: INVALID_DEVICE_REQUEST for what they do not know. They complete the request themselves if it succeeds.
 NTSTATUS volume_ioctl(Call& c, const std::shared_ptr<File>& f, const Volume& v);
 NTSTATUS volume_fsctl(Call& c, const std::shared_ptr<File>& f, const Volume& v);

@@ -192,7 +192,7 @@ void disc_init(const std::string& root) {
     while (g_dir.size() > 1 && g_dir.back() == '/') g_dir.pop_back();
     g_dir += ".disc";
     g_files = g_dir + "/files";
-    for (char letter = 'E'; letter < 'Y' && !add_drive(std::string(1, letter) + "=" + g_files, true); ++letter) {}
+    for (char letter = 'Y'; letter > 'D' && !add_drive(std::string(1, letter) + "=" + g_files, true); --letter) {}
 }
 
 std::optional<Disc> disc_info() {

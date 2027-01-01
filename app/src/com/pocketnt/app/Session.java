@@ -153,6 +153,8 @@ final class Session implements Link.Listener {
         }
         if (hardwareBridge == null) hardwareBridge = new HardwareBridge(app, main);
         hardwareBridge.start(link);
+        if (storageBridge == null) storageBridge = new StorageBridge(app, main);
+        storageBridge.start(link);
         gamepads.tellAll();
         SessionService.start(app);
         external.startMonitoring();
@@ -202,6 +204,7 @@ final class Session implements Link.Listener {
 
     private boolean watchingBattery;
     private HardwareBridge hardwareBridge;
+    private StorageBridge storageBridge;
     private final BroadcastReceiver battery = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
@@ -270,12 +273,17 @@ final class Session implements Link.Listener {
             watchingBattery = false;
         }
         if (hardwareBridge != null) hardwareBridge.stop();
+        if (storageBridge != null) storageBridge.stop();
         SessionService.stop(app);
         needed = false;
         tellAwake();
         windows.clear();
         starting.clear();
         for (ProgramActivity p : new ArrayList<>(programs)) p.finishAndRemoveTask();
+    }
+
+    void refreshStorage() {
+        if (storageBridge != null) storageBridge.refreshNow();
     }
 
     Link link() {

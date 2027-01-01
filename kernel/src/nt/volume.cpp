@@ -210,14 +210,14 @@ void journal_init(const std::string& root) {
     g_serial = root + ".serial";
 }
 
-const Volume* whole_volume(const File& f) {
-    if (!f.whole) return nullptr;
-    const Volume* v = volume_of(f.host_path);
-    return v && !v->optical && v->host == f.host_path ? v : nullptr;
+std::optional<Volume> whole_volume(const File& f) {
+    if (!f.whole) return std::nullopt;
+    auto v = volume_of(f.host_path);
+    return v && !v->optical && v->host == f.host_path ? v : std::nullopt;
 }
 
 void journal(const std::string& host, u32 reason) {
-    const Volume* v = volume_of(host);
+    const auto v = volume_of(host);
     if (!v || v->optical || g_base.empty()) return;
     Journal j(*v, O_RDWR);
     if (!j) return;
@@ -246,7 +246,7 @@ NTSTATUS file_usn(Call& c, const std::shared_ptr<File>& f) {
     FileStat s{};
     const size_t slash = f->host_path.rfind('/');
     if (slash == std::string::npos || lstat(f->host_path.c_str(), &sb) != 0 || !file_stat(f->host_path, s)) return st::OBJECT_NAME_NOT_FOUND;
-    const Volume* v = volume_of(f->host_path);
+    const auto v = volume_of(f->host_path);
     const bool top = v && v->host == f->host_path;
     const std::string dir = top ? f->host_path : f->host_path.substr(0, slash);
     if (stat(dir.c_str(), &up) != 0) return errno_status(errno);
@@ -307,7 +307,7 @@ NTSTATUS volume_fsctl(Call& c, const std::shared_ptr<File>& f, const Volume& v) 
                 }
                 attach_watch(*f, fd);
             }
-            return submit_io(c, f, POLLIN, [w = std::weak_ptr<File>(f), &v, r, out, len](NTSTATUS& rs, u64& info, NTSTATUS end) {
+            return submit_io(c, f, POLLIN, [w = std::weak_ptr<File>(f), v, r, out, len](NTSTATUS& rs, u64& info, NTSTATUS end) {
                 if (end) return rs = end, true;
                 if (auto file = w.lock()) drain_watch(*file);
                 rs = read_changes(v, r, out, len, info);
@@ -392,19 +392,21 @@ NTSTATUS volume_ioctl(Call& c, const std::shared_ptr<File>& f, const Volume& v) 
             const u64 d[4] = {1, 0, 1 << 20, bytes};
             return answer(c, d);
         }
-        case 0x70000: {  // IOCTL_DISK_GET_DRIVE_GEOMETRY {cylinders, FixedMedia, tracks, sectors, bytes a sector}
+        case 0x70000: {  // IOCTL_DISK_GET_DRIVE_GEOMETRY {cylinders, MediaType, tracks, sectors, bytes a sector}
+            const u32 media = v.removable && v.letter >= u'E' ? 11u /*RemovableMedia*/ : 12u /*FixedMedia*/;
             const struct {
                 u64 cylinders;
                 u32 media, tracks, sectors, sector;
-            } d{bytes / (255 * 63 * 512), 12, 255, 63, 512};
+            } d{bytes / (255 * 63 * 512), media, 255, 63, 512};
             return answer(c, d);
         }
         case 0x700A0: {  // IOCTL_DISK_GET_DRIVE_GEOMETRY_EX: the same, and the length
+            const u32 media = v.removable && v.letter >= u'E' ? 11u /*RemovableMedia*/ : 12u /*FixedMedia*/;
             const struct {
                 u64 cylinders;
                 u32 media, tracks, sectors, sector;
                 u64 length;
-            } d{bytes / (255 * 63 * 512), 12, 255, 63, 512, bytes};
+            } d{bytes / (255 * 63 * 512), media, 255, 63, 512, bytes};
             return answer(c, d);
         }
         case 0x74080: {  // SMART_GET_VERSION {version, revision, 0, disks, capabilities: identify and SMART, 0[4]}
@@ -436,13 +438,15 @@ NTSTATUS volume_ioctl(Call& c, const std::shared_ptr<File>& f, const Volume& v) 
                 return answer(c, d);
             }
             if (what == 0) {  // StorageDeviceProperty: STORAGE_DEVICE_DESCRIPTOR
+                const bool ext = v.removable && v.letter >= u'E';
                 u8 d[0x50] = {};
-                const u32 head[] = {0x28, sizeof d, 0, 0x28, 0x30, 0, 0x38, 17 /*BusTypeNvme*/, 0};
+                const u32 head[] = {0x28, sizeof d, 0, 0x28, 0x30, 0, 0x38, ext ? 7u /*BusTypeUsb*/ : 17u /*BusTypeNvme*/, 0};
                 const std::string serial = disk_serial();
                 std::memcpy(d + 0x38, serial.data(), std::min<size_t>(serial.size(), 0x17));
                 std::memcpy(d, head, sizeof head);
+                if (ext) d[0x0A] = 1;  // RemovableMedia
                 std::memcpy(d + 0x28, host_name().c_str(), host_name().size());
-                std::memcpy(d + 0x30, "Storage", 8);
+                std::memcpy(d + 0x30, ext ? "Removable" : "Storage", ext ? 10 : 8);
                 const u32 n = std::min<u32>(c.arg32(9), sizeof d);
                 if (n < 8) return st::BUFFER_TOO_SMALL;
                 std::memcpy(gp<void>(c.arg(8)), d, n);

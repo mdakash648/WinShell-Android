@@ -2,17 +2,22 @@
 #include "image.hpp"
 #include "log.hpp"
 #include "spawn.hpp"
+#include "win32k/session.hpp"
 
 #include <dirent.h>
+#include <sched.h>
 #include <sys/stat.h>
 #include <sys/inotify.h>
 #include <sys/statfs.h>
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <unordered_map>
-#include <algorithm>
 #include <vector>
 
 namespace pn {
@@ -26,52 +31,250 @@ const std::string& host_name() {
 }
 
 static std::string g_root;
-static std::vector<Volume> g_volumes = {{u'C', 3, "", u"Windows", false, true}, {u'Z', 9, "", u"Android", false, true}};
+static std::vector<Volume> g_base_volumes = {{u'C', 3, "", u"Windows", false, true}, {u'Z', 9, "", u"Android", false, true}};
+static std::atomic<bool> g_base_dirty{true};
+static std::mutex g_vol_mu;
+static std::vector<Volume> g_cached_volumes;
+static std::vector<std::string> g_prev_dynamic_hosts;
+static u64 g_cached_seq = 0;
+
+constexpr size_t kMaxDynamicVolumes = 20;  // E..X
+
+struct DynamicVolumeEntry {
+    u8 letter;
+    u32 number;
+    u8 removable;
+    char host[512];
+    char label[128];
+};
+
+struct SharedVolumes {
+    std::atomic<u64> seq{0};  // 0 = never published, odd = updating, even >= 2 = published snapshot
+    u32 count = 0;
+    DynamicVolumeEntry items[kMaxDynamicVolumes];
+};
+
+static void evict_listings(const std::string& prefix);
+
+static u32 number_for_letter(char letter, bool optical, size_t base_count) {
+    if (optical) return 8;
+    if (letter >= 'E' && letter <= 'X') return 10u + static_cast<u32>(letter - 'E');
+    return static_cast<u32>(base_count + 2);
+}
+
+static void sync_volumes_locked(std::vector<std::string>& stale_hosts) {
+    if (!win32k::session_has(win32k::SLOT_VOLUMES)) {
+        if (!g_base_dirty.load(std::memory_order_acquire) && !g_cached_volumes.empty()) return;
+        g_cached_volumes = g_base_volumes;
+        g_base_dirty.store(false, std::memory_order_release);
+        return;
+    }
+    const auto& sv = win32k::shared_state<SharedVolumes>(win32k::SLOT_VOLUMES);
+    const u64 s1 = sv.seq.load(std::memory_order_acquire);
+    if (!g_base_dirty.load(std::memory_order_acquire) && (s1 & 1) == 0 && s1 == g_cached_seq && !g_cached_volumes.empty()) return;
+
+    u64 seq = 0;
+    u32 count = 0;
+    DynamicVolumeEntry snap[kMaxDynamicVolumes]{};
+    bool ok = false;
+    for (int tries = 0; tries < 64; ++tries) {
+        const u64 a = sv.seq.load(std::memory_order_acquire);
+        if (a & 1) {
+            sched_yield();
+            continue;
+        }
+        count = std::min<u32>(sv.count, kMaxDynamicVolumes);
+        if (count) std::memcpy(snap, sv.items, count * sizeof(DynamicVolumeEntry));
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const u64 b = sv.seq.load(std::memory_order_relaxed);
+        if (a == b) {
+            seq = a;
+            ok = true;
+            break;
+        }
+    }
+    if (!ok) return;
+
+    const bool published = seq >= 2;
+    std::vector<Volume> merged;
+    Volume z_vol{u'Z', 9, "", widen(host_name()), false, false};
+    bool used[26]{};
+    bool has_extra_non_optical = false;
+
+    for (const Volume& v : g_base_volumes) {
+        if (v.letter == u'Z') {
+            z_vol = v;
+            continue;
+        }
+        if (published && !v.optical && v.letter >= u'E' && v.letter <= u'X') continue;
+        if (v.letter >= u'A' && v.letter <= u'Z') used[v.letter - u'A'] = true;
+        if (v.letter != u'C' && !v.optical) has_extra_non_optical = true;
+        merged.push_back(v);
+    }
+
+    std::vector<std::string> next_dyn_hosts;
+    for (u32 i = 0; i < count; ++i) {
+        const DynamicVolumeEntry& e = snap[i];
+        if (e.letter < 'E' || e.letter > 'X') continue;
+        if (used[e.letter - 'A']) continue;
+        std::string host(e.host, strnlen(e.host, sizeof(e.host)));
+        if (host.empty() || host[0] != '/') continue;
+        while (host.size() > 1 && host.back() == '/') host.pop_back();
+        std::string label(e.label, strnlen(e.label, sizeof(e.label)));
+        used[e.letter - 'A'] = true;
+        has_extra_non_optical = true;
+        next_dyn_hosts.push_back(host);
+        merged.push_back(Volume{static_cast<char16_t>(e.letter), e.number ? e.number : number_for_letter(static_cast<char>(e.letter), false, 0),
+                                std::move(host), widen(label), e.removable != 0, true, false});
+    }
+
+    std::stable_sort(merged.begin(), merged.end(), [](const Volume& a, const Volume& b) { return a.letter < b.letter; });
+    if (has_extra_non_optical) z_vol.listed = false;
+    merged.push_back(std::move(z_vol));
+
+    for (const std::string& old_host : g_prev_dynamic_hosts) {
+        if (std::find(next_dyn_hosts.begin(), next_dyn_hosts.end(), old_host) == next_dyn_hosts.end()) {
+            stale_hosts.push_back(old_host);
+        }
+    }
+
+    g_cached_volumes = std::move(merged);
+    g_prev_dynamic_hosts = std::move(next_dyn_hosts);
+    g_cached_seq = seq;
+    g_base_dirty.store(false, std::memory_order_release);
+}
+
+static void flush_stale(const std::vector<std::string>& stale_hosts) {
+    for (const std::string& h : stale_hosts) evict_listings(h);
+}
 
 void fs_init(const std::string& root) {
     g_root = root;
     while (g_root.size() > 1 && g_root.back() == '/') g_root.pop_back();
-    g_volumes[0].host = g_root;
-    g_volumes.back().label = widen(host_name());
+    g_base_volumes[0].host = g_root;
+    g_base_volumes.back().label = widen(host_name());
     if (!read_case_table(g_root + "/Windows/System32/l_intl.nls")) PN_INFO("[fs] no l_intl.nls: only a to z are the same in any case");
-    if (access("/", R_OK) != 0) g_volumes.back().listed = false;  // an app may not look there
+    if (access("/", R_OK) != 0) g_base_volumes.back().listed = false;  // an app may not look there
+    g_base_dirty.store(true, std::memory_order_release);
 }
 
-std::u16string Volume::device() const { return u"\\Device\\HarddiskVolume" + std::u16string(1, static_cast<char16_t>(u'0' + number)); }
+std::u16string Volume::device() const { return u"\\Device\\HarddiskVolume" + widen(std::to_string(number)); }
 std::u16string Volume::name() const {
-    return u"Volume{504e5400-0000-0000-0000-00000000000" + std::u16string(1, static_cast<char16_t>(u'0' + number)) + u"}";
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "Volume{504e5400-0000-0000-0000-%012x}", number);
+    return widen(buf);
 }
 
-const std::vector<Volume>& volumes() { return g_volumes; }
+std::vector<Volume> volumes() {
+    std::vector<std::string> stale;
+    std::vector<Volume> out;
+    {
+        std::lock_guard lk(g_vol_mu);
+        sync_volumes_locked(stale);
+        out = g_cached_volumes;
+    }
+    flush_stale(stale);
+    return out;
+}
 
 bool add_drive(const std::string& spec, bool optical) {
-    if (spec.size() < 3 || spec[1] != '=' || spec[0] < 'D' || spec[0] > 'Y' || g_volumes.size() > 6) return false;
-    Volume v{static_cast<char16_t>(spec[0]), static_cast<u32>(g_volumes.size() + 2), spec.substr(2), u"", true, true, optical};
+    if (spec.size() < 3 || spec[1] != '=' || spec[0] < 'D' || spec[0] > 'Y' || g_base_volumes.size() >= 24) return false;
+    Volume v{static_cast<char16_t>(spec[0]), number_for_letter(spec[0], optical, g_base_volumes.size()), spec.substr(2), u"", true, true, optical};
     if (const size_t at = v.host.find('='); at != std::string::npos) {
         v.label = widen(v.host.substr(at + 1));
         v.host.resize(at);
     }
     while (v.host.size() > 1 && v.host.back() == '/') v.host.pop_back();
-    for (Volume& o : g_volumes) {
+    for (Volume& o : g_base_volumes) {
         if (o.letter == v.letter) return false;
         if (o.letter == u'Z' && !optical) o.listed = false;
     }
-    g_volumes.insert(g_volumes.end() - 1, v);  // Z: has everything, and comes last
+    g_base_volumes.insert(g_base_volumes.end() - 1, v);  // Z: has everything, and comes last
+    g_base_dirty.store(true, std::memory_order_release);
     return true;
 }
 
-const Volume* volume_of(const std::string& host) {
-    for (auto& v : g_volumes)
-        if (host.compare(0, v.host.size(), v.host) == 0 && (host.size() == v.host.size() || host[v.host.size()] == '/') &&
-            (v.letter == u'Z' || !v.host.empty()))
-            return &v;
-    return nullptr;
+void set_dynamic_volumes(const std::vector<Volume>& vols) {
+    DynamicVolumeEntry next[kMaxDynamicVolumes]{};
+    u32 count = 0;
+    bool used[26]{};
+    for (const Volume& b : g_base_volumes) {
+        if (b.letter == u'C' || b.letter == u'D' || b.letter == u'Z' || b.optical) {
+            if (b.letter >= u'A' && b.letter <= u'Z') used[b.letter - u'A'] = true;
+        }
+    }
+
+    std::vector<Volume> sorted = vols;
+    std::stable_sort(sorted.begin(), sorted.end(), [](const Volume& a, const Volume& b) { return a.letter < b.letter; });
+    for (const Volume& v : sorted) {
+        if (count >= kMaxDynamicVolumes) break;
+        if (v.letter < u'E' || v.letter > u'X') continue;
+        const char letter = static_cast<char>(v.letter);
+        if (used[letter - 'A']) continue;
+        std::string host = v.host;
+        while (host.size() > 1 && host.back() == '/') host.pop_back();
+        if (host.empty() || host[0] != '/' || host.size() >= sizeof(next[0].host)) continue;
+        std::string label = narrow(v.label);
+        if (label.size() >= sizeof(next[0].label)) label.resize(sizeof(next[0].label) - 1);
+        DynamicVolumeEntry& e = next[count++];
+        e.letter = static_cast<u8>(letter);
+        e.number = number_for_letter(letter, false, 0);
+        e.removable = 1;
+        std::memcpy(e.host, host.data(), host.size());
+        std::memcpy(e.label, label.data(), label.size());
+        used[letter - 'A'] = true;
+    }
+
+    auto& sv = win32k::shared_state<SharedVolumes>(win32k::SLOT_VOLUMES);
+    bool changed = false;
+    {
+        win32k::UserGuard g;
+        const u64 cur_seq = sv.seq.load(std::memory_order_acquire);
+        bool same = cur_seq >= 2 && sv.count == count;
+        if (same && count > 0) same = std::memcmp(sv.items, next, count * sizeof(DynamicVolumeEntry)) == 0;
+        if (!same) {
+            sv.seq.fetch_add(1, std::memory_order_acq_rel);
+            sv.count = count;
+            if (count > 0) std::memcpy(sv.items, next, count * sizeof(DynamicVolumeEntry));
+            sv.seq.fetch_add(1, std::memory_order_release);
+            changed = true;
+        }
+    }
+    if (changed) {
+        std::string summary;
+        for (u32 i = 0; i < count; ++i) {
+            if (i) summary += ", ";
+            summary += static_cast<char>(next[i].letter);
+            summary += ":=";
+            summary += next[i].host;
+        }
+        PN_INFO("[fs] dynamic volumes (%u): %s", count, summary.empty() ? "none" : summary.c_str());
+        win32k::tell_of_devices();
+    }
+}
+
+std::optional<Volume> volume_of(const std::string& host) {
+    std::vector<std::string> stale;
+    std::optional<Volume> found;
+    {
+        std::lock_guard lk(g_vol_mu);
+        sync_volumes_locked(stale);
+        for (const auto& v : g_cached_volumes) {
+            if (host.compare(0, v.host.size(), v.host) == 0 && (host.size() == v.host.size() || host[v.host.size()] == '/') &&
+                (v.letter == u'Z' || !v.host.empty())) {
+                found = v;
+                break;
+            }
+        }
+    }
+    flush_stale(stale);
+    return found;
 }
 
 std::u16string device_path(const std::u16string& path) {
     const size_t at = path.compare(0, 4, u"\\??\\") == 0 ? 4 : 0;
     if (path.size() < at + 2 || path[at + 1] != u':') return path;
-    for (auto& v : g_volumes)
+    for (const auto& v : volumes())
         if ((path[at] & ~0x20) == v.letter) return v.device() + path.substr(at + 2);
     return path;
 }
@@ -145,6 +348,20 @@ static void unwatch(Listing& l) {
     g_watched.erase(l.watch);
     l.watch = -1;
     l.settled = false;
+}
+
+static void evict_listings(const std::string& prefix) {
+    if (prefix.empty()) return;
+    std::lock_guard lk(g_listings_mu);
+    for (auto it = g_listings.begin(); it != g_listings.end();) {
+        const std::string& d = it->first;
+        if (d.compare(0, prefix.size(), prefix) == 0 && (d.size() == prefix.size() || d[prefix.size()] == '/')) {
+            unwatch(it->second);
+            it = g_listings.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 // Brings the listings of watched directories up to date. The host's kernel queues what happened as it happens.
@@ -279,9 +496,11 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct 
             return st::SUCCESS;
         }
         // The names the mount manager gives volumes (nt/mount.cpp).
-        if (starts_with_i(rest, u"Volume{"))
-            for (auto& v : g_volumes)
+        if (starts_with_i(rest, u"Volume{")) {
+            const auto vols = volumes();
+            for (const auto& v : vols)
                 if (const std::u16string name = v.name(); starts_with_i(rest, name)) p = p.substr(0, pre) + v.drive() + rest.substr(name.size());
+        }
         if (!take_drive(pre)) {
             if (starts_with_i(rest, u"UNC\\")) return st::OBJECT_PATH_NOT_FOUND;
             return st::OBJECT_NAME_NOT_FOUND;
@@ -295,7 +514,8 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct 
     } else if (starts_with_i(p, u"\\Device\\HarddiskVolume")) {
         size_t s = p.find(u'\\', 8);
         drive = u'C';
-        for (auto& v : g_volumes)
+        const auto vols = volumes();
+        for (const auto& v : vols)
             if (ieq(p.substr(0, s), v.device())) drive = v.letter;
         drive_rel = s == std::u16string::npos ? u"\\" : p.substr(s);
     } else if (starts_with_i(p, u"\\Device\\Harddisk0\\DR0")) {
@@ -311,8 +531,9 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct 
         return st::OBJECT_PATH_SYNTAX_BAD;
     }
 
+    const auto vols = volumes();
     const Volume* volume = nullptr;
-    for (auto& v : g_volumes)
+    for (const auto& v : vols)
         if (v.letter == drive) volume = &v;
     if (!volume) return st::OBJECT_PATH_NOT_FOUND;
 
@@ -475,7 +696,7 @@ bool make_link(const std::string& host, const Link& link) {
 }
 
 std::string follow_links(std::string host) {
-    const Volume* v = volume_of(host);
+    auto v = volume_of(host);
     size_t at = v ? v->host.size() + 1 : std::string::npos;
     for (int links = 0; at < host.size();) {
         const size_t end = std::min(host.find('/', at), host.size());
@@ -505,7 +726,7 @@ std::string follow_links(std::string host) {
 }
 
 std::u16string host_to_dos(const std::string& host) {
-    const Volume* v = volume_of(host);
+    const auto v = volume_of(host);
     if (!v) return {};
     std::string rel = host.substr(v->host.size());
     std::u16string out = v->drive();

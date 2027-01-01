@@ -660,6 +660,11 @@ final class Link {
                 + Math.max(0, Math.min(100, brightness)) + (clean.isEmpty() ? "" : " " + clean));
     }
 
+    /** Replaces the session's live removable volume table (tab-separated letter, path, label triples). */
+    void volumes(String tabSeparatedEntries) {
+        send(tabSeparatedEntries == null || tabSeparatedEntries.isEmpty() ? "V" : "V\t" + tabSeparatedEntries);
+    }
+
     /** What a game controller has pressed, see Gamepads. */
     void gamepad(String line) {
         send(line);

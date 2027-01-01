@@ -166,6 +166,7 @@ public final class MainActivity extends PanelActivity {
     protected void onResume() {
         super.onResume();
         if (seen) Updates.look(this);
+        if (session.running()) session.refreshStorage();
         Star.back(this, this::matchStar);
         if (setup != null) setup.onResume();
         if (!askedForStorage) return;

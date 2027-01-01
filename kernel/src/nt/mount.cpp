@@ -17,8 +17,8 @@ namespace {
 std::u16string letter_link(const Volume& v) { return u"\\DosDevices\\" + v.drive(); }
 std::u16string name_link(const Volume& v) { return u"\\??\\" + v.name(); }
 
-const Volume* find(const std::u16string& s) {
-    for (auto& v : volumes())
+const Volume* find(const std::vector<Volume>& vols, const std::u16string& s) {
+    for (const auto& v : vols)
         if (s == v.device() || s == name_link(v) || s == letter_link(v) || s == u"\\??\\" + v.drive()) return &v;
     return nullptr;
 }
@@ -26,11 +26,12 @@ const Volume* find(const std::u16string& s) {
 }  // namespace
 
 NTSTATUS mount_ioctl(u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u64& info) {
+    const std::vector<Volume> vols = volumes();
     switch (code) {
     case 0x6D0030:    // IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH: {u16 bytes, name} -> {u32 bytes, names}
     case 0x6D0034: {  // ..._PATHS: all the places it is mounted at
         if (in_len < 2 || in_len < 2u + *gp<u16>(in)) return st::INVALID_PARAMETER;
-        const Volume* v = find(std::u16string(gp<char16_t>(in + 2), *gp<u16>(in) / 2));
+        const Volume* v = find(vols, std::u16string(gp<char16_t>(in + 2), *gp<u16>(in) / 2));
         if (!v) return st::OBJECT_NAME_NOT_FOUND;
         u32 bytes = 2 * 4;  // "C:", its end, and the list's end
         if (out_len < 4) return st::INVALID_PARAMETER;
@@ -56,9 +57,9 @@ NTSTATUS mount_ioctl(u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u64& in
         std::u16string link = text(0), device = text(16);
         struct Point { const Volume* v; std::u16string link; };
         std::vector<Point> points;
-        for (auto& v : volumes())
+        for (const auto& v : vols)
             if (present(v)) for (const std::u16string& l : {letter_link(v), name_link(v)})
-                if ((link.empty() || find(link) == &v) && (device.empty() || device == v.device())) points.push_back({&v, l});
+                if ((link.empty() || find(vols, link) == &v) && (device.empty() || device == v.device())) points.push_back({&v, l});
         if (points.empty()) return st::OBJECT_NAME_NOT_FOUND;
         u32 need = 8 + 24 * static_cast<u32>(points.size());
         for (auto& p : points) need += static_cast<u32>(p.link.size() * 2 + 4 + p.v->device().size() * 2);

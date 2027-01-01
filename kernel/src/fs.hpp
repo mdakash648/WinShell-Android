@@ -4,6 +4,7 @@
 // \??\C:\Windows, \SystemRoot\System32 and \Device\HarddiskVolume1\... all resolve here.
 // Lookups are case-insensitive, like NTFS, even though the host file system is not.
 #pragma once
+#include <optional>
 #include <string>
 #include <sys/stat.h>
 #include <vector>
@@ -32,10 +33,12 @@ struct Volume {
     std::u16string device() const;
     std::u16string name() const;  // Volume{...}
 };
-const std::vector<Volume>& volumes();
+std::vector<Volume> volumes();
 // LETTER=DIRECTORY, or LETTER=DIRECTORY=LABEL. The first one takes the place of Z: in the list of drives.
 bool add_drive(const std::string& spec, bool optical = false);
-const Volume* volume_of(const std::string& host);
+// Replaces the session's live removable drives (E:..X:) in shared memory for all running and future processes.
+void set_dynamic_volumes(const std::vector<Volume>& vols);
+std::optional<Volume> volume_of(const std::string& host);
 // \Device\HarddiskVolume3\... of C:\... or \??\C:\..., anything else as it is.
 std::u16string device_path(const std::u16string& path);
 

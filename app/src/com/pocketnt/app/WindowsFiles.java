@@ -62,11 +62,21 @@ public final class WindowsFiles extends ContentProvider {
         for (String drive : new String[] {"c", "d"}) {
             String base = (drive.equals("c") ? root(ctx) : storage()).getCanonicalPath() + "/";
             if (!f.getPath().startsWith(base)) continue;
-            Uri.Builder b = new Uri.Builder().scheme(ContentResolver.SCHEME_CONTENT).authority(ctx.getPackageName() + ".files").appendPath(drive);
-            for (String part : f.getPath().substring(base.length()).split("/")) b.appendPath(part);
-            return b.build();
+            return buildFileUri(ctx, drive, f.getPath().substring(base.length()));
+        }
+        for (StorageBridge.Volume v : StorageBridge.activeVolumes(ctx)) {
+            String base = new File(v.path).getCanonicalPath() + "/";
+            if (!f.getPath().startsWith(base)) continue;
+            return buildFileUri(ctx, String.valueOf(Character.toLowerCase(v.letter)), f.getPath().substring(base.length()));
         }
         throw new IOException(ctx.getString(R.string.file_elsewhere, f));
+    }
+
+    private static Uri buildFileUri(Context ctx, String drive, String rel) {
+        Uri.Builder b = new Uri.Builder().scheme(ContentResolver.SCHEME_CONTENT)
+                .authority(ctx.getPackageName() + ".files").appendPath(drive);
+        for (String part : rel.split("/")) b.appendPath(part);
+        return b.build();
     }
 
     private File file(Uri uri) throws FileNotFoundException {
@@ -74,7 +84,12 @@ public final class WindowsFiles extends ContentProvider {
         Context ctx = getContext();
         if (path == null || ctx == null || path.length() < 4) throw new FileNotFoundException(String.valueOf(uri));
         if (path.matches("/clip/clip-?[0-9]+\\.png")) return new File(ctx.getCacheDir(), path.substring(6));
-        File base = path.startsWith("/c/") ? root(ctx) : path.startsWith("/d/") ? storage() : null;
+        File base = path.startsWith("/c/") ? root(ctx)
+                : path.startsWith("/d/") ? storage()
+                : path.length() > 3 && path.charAt(0) == '/' && path.charAt(2) == '/'
+                        && path.charAt(1) >= 'e' && path.charAt(1) <= 'x'
+                        ? StorageBridge.directoryFor(ctx, Character.toUpperCase(path.charAt(1)))
+                        : null;
         if (base == null) throw new FileNotFoundException(path);
         try {
             File f = new File(base, path.substring(3)).getCanonicalFile();
@@ -99,7 +114,7 @@ public final class WindowsFiles extends ContentProvider {
 
     @Override
     public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
-        if (uri.getPath() != null && !uri.getPath().matches("/[cd]/.*") && !"r".equals(mode))
+        if (uri.getPath() != null && !uri.getPath().matches("/[c-x]/.*") && !"r".equals(mode))
             throw new FileNotFoundException("Read only");
         return ParcelFileDescriptor.open(file(uri), ParcelFileDescriptor.parseMode(mode));
     }

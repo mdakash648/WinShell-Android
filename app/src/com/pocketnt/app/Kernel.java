@@ -254,6 +254,10 @@ final class Kernel {
         if (driveD) {
             cmd.add("--drive");
             cmd.add("D=" + WindowsFiles.storage() + "=" + ctx.getString(R.string.phone));
+            for (String spec : StorageBridge.bootSpecs(ctx)) {
+                cmd.add("--drive");
+                cmd.add(spec);
+            }
         }
         if (usbBridge != null && usbBridge.running()) {
             cmd.add("--usb-drive");
