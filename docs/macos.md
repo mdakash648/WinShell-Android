@@ -28,9 +28,12 @@ is for you to find out. In particular, **it is not settled whether they cover us
 Unpack the archive, move `PocketNT.app` to your programs and open it. The first time it asks for the language of Windows and whether you accept Microsoft's terms, then downloads and installs Windows.
 A download that was interrupted goes on where it stopped. Windows is in `~/Library/Application Support/PocketNT/windows.img`.
 
-- **Keys.** Command and Control are both Windows' Ctrl, so ⌘C and ⌘V copy and paste. Option is Alt. The right Command key is the Windows key.
+- **Keys.** Command and Control are both Windows' Ctrl, so ⌘C and ⌘V copy and paste. The left Option key is Alt, and the right one types what
+  the keyboard has there, as AltGr does; where `@`, `[` and others need Option, both type them. The right Command key is the Windows key.
   ⌘Q, ⌘H, ⌘M and ⌃⌘F stay the Mac's. The Mac's input methods work.
-- **Clipboard.** Text goes both ways.
+- **Clipboard.** Text and pictures go both ways. Files that you copy in the Finder can be pasted in Windows, if they are on drive `Z:`.
+- **Dragging.** Files that you drag from the Finder onto a window or the desktop of Windows are copied there, or opened, as that window does it. They stay where they are, too.
+  Only those on drive `Z:` can be dragged, and not from Windows to the Mac.
 - **Sound.** Programs play through the Mac's speakers. The first one that records makes macOS ask whether PocketNT may use the microphone.
 - **GPU.** Direct3D 10 and 11 and OpenGL 3.3 draw with it, through Metal. `POCKETNT_GPU=0` in the environment of the app has the processor draw instead.
 - **Size.** The desktop follows the window. ⌃⌘F is for full screen.
@@ -65,7 +68,7 @@ downloaded it, on another Mac: macOS refuses it there.
 | `--keep-image` | keeps the downloaded file |
 | `--disk FILE` | puts Windows somewhere else; `pocketnt --disk FILE` or the variable `POCKETNT_DISK` says so later |
 
-`windows.img` says that it has 256 GB, but takes only what is in it, about 6 GB at first. To remove everything, run `./pocketnt --stop`, and delete the app and the folder in `Application Support`.
+`windows.img` says that it has 256 GB, but takes only what is in it, about 6 GB at first. What you delete in Windows, the Mac gets back at once. To remove everything, run `./pocketnt --stop`, and delete the app and the folder in `Application Support`.
 
 ### Run
 
@@ -83,6 +86,7 @@ all after it belongs to the program.
   Windows writes there are yours. `C:` is in `windows.img` and much faster with many small files: copying 22,000 of them took 83 seconds from the
   Mac's disk, and 15 within `C:`. Install games and large programs there. Programs start in `C:\Users\user`, not in the terminal's folder;
   `--cwd 'Z:\Users\me\build'` starts them elsewhere. macOS may ask whether your terminal may use a folder such as Documents.
+  Of the attributes of Windows, files on `Z:` keep only read-only.
 - **Exit codes.** macOS has 8 bits for them, Windows 32. The lowest 8 are passed on; if those are 0 and the code is not, it becomes 1. So success and
   failure are never confused.
 - **Ctrl+C** goes to every program at the terminal, as in Windows. A program that does not handle it ends with code 58, the lowest 8 bits of Windows'

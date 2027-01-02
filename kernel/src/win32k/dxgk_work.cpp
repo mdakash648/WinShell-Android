@@ -64,9 +64,13 @@ std::vector<std::shared_ptr<pn::Event>> go_on() {
     std::erase_if(g_contexts, [](auto& w) { return w.expired(); });
     for (bool more = true; more;) {
         more = false;
-        for (auto& weak : g_contexts) {
+        // Prefer ready work in priority-one contexts. Existing work remains
+        // FIFO within each context and a blocked preference never prevents
+        // another context from satisfying the fence it is waiting for.
+        for (i32 priority : {1, 0}) for (auto& weak : g_contexts) {
             auto ctx = weak.lock();
-            while (ctx && !ctx->work.empty()) {
+            if (!ctx || ctx->in_process_priority != priority) continue;
+            while (!ctx->work.empty()) {
                 Work& w = ctx->work.front();
                 if (w.kind == Work::Commands) {
                     if (!w.started && w.start) {
@@ -193,6 +197,13 @@ void commands_done(const std::shared_ptr<Object>& ctx) {
     change([&] {
         if (!ctx->work.empty() && ctx->work.front().kind == Work::Commands) ctx->work.pop_front();
     });
+}
+
+std::shared_ptr<Object> new_fence(u64 value) {
+    auto o = std::make_shared<Object>();
+    o->type = Object::Fence;
+    o->memory = new_value(value);
+    return o->memory ? o : nullptr;
 }
 
 void signal(const std::shared_ptr<Object>& fence, u64 v) {

@@ -43,11 +43,6 @@ void set_pins(const std::vector<std::wstring> &paths);
 // Adds a file or a folder to them, for Explorer's menu.
 int pin(const wchar_t *path);
 
-// Taskbar pinned programs, kept separately in the registry.
-std::vector<std::wstring> taskbar_pins();
-void set_taskbar_pins(const std::vector<std::wstring> &paths);
-bool is_taskbar_pinned(const std::wstring &path);
-void toggle_taskbar_pin(const std::wstring &path);
 std::wstring resolve_target(const std::wstring &path);
 std::wstring executable_path(HWND window);
 HICON small_icon(const std::wstring &path);

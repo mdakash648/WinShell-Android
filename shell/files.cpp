@@ -492,7 +492,7 @@ int settings(const wchar_t *uri) {
         {L"network", L"control.exe", L"ncpa.cpl"}, {L"sound", L"control.exe", L"mmsys.cpl"}, {L"apps-volume", L"control.exe", L"mmsys.cpl"},
         {L"dateandtime", L"control.exe", L"timedate.cpl"}, {L"region", L"control.exe", L"intl.cpl"},
         {L"mouse", L"control.exe", L"main.cpl"}, {L"about", L"control.exe", L"sysdm.cpl"}, {L"power", L"control.exe", L"powercfg.cpl"},
-        {L"easeofaccess", L"control.exe", L"/name Microsoft.EaseOfAccessCenter"}, {L"fonts", L"control.exe", L"fonts"},
+        {L"easeofaccess", L"control.exe", L"/name Microsoft.EaseOfAccessCenter"}, {L"fonts", L"explorer.exe", L"shell:Fonts"},  // "control fonts" opens this page
     };
     const wchar_t *page = StrChrW(uri, L':');
     page = page ? page + 1 : L"";
@@ -1357,8 +1357,10 @@ void look_at_drives() {
     before = now;
     for (int i = 0; i < 26; ++i) {
         const wchar_t drive[] = {static_cast<wchar_t>(L'A' + i), L':', L'\\', 0};
-        if (changed >> i & 1) SHChangeNotify(now >> i & 1 ? SHCNE_DRIVEADD : SHCNE_DRIVEREMOVED, SHCNF_PATHW, drive, nullptr);
+        if (!(changed >> i & 1)) continue;
+        SHChangeNotify(now >> i & 1 ? SHCNE_DRIVEADD : SHCNE_DRIVEREMOVED, SHCNF_PATHW, drive, nullptr);
     }
+    if (changed) SendNotifyMessageW(HWND_BROADCAST, WM_DEVICECHANGE, 7 /*DBT_DEVNODES_CHANGED*/, 0);  // for programs that list them themselves
 }
 
 int mount(const wchar_t *image) {

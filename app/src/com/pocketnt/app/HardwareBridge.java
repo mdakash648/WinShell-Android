@@ -212,10 +212,6 @@ final class HardwareBridge {
                 setMuted("1".equals(what.trim()));
                 push();
                 return true;
-            case "brightness":
-                setBrightness(parsePercent(what), front);
-                push();
-                return true;
             default:
                 return false;
         }
@@ -305,6 +301,7 @@ final class HardwareBridge {
         }
     }
 
+    @SuppressWarnings("unused")
     private void setBrightness(int percent, Activity front) {
         lastBrightness = percent;
         // Apply immediately to the current window without requiring any special permission.

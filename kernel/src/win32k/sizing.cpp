@@ -78,7 +78,10 @@ void move_size_loop(Call& c, Window* w, u32 hit, bool keyboard) {
     };
     while (window(h) && q.capture == h) {
         Msg m;
-        if (!next_message(c, q, 0, 0, 0, true, m)) {
+        // The program may have taken the end of the drag out of the queue itself, from a timer: Chrome and Edge look there for messages.
+        const bool taken = !keyboard && !(q.keys[1] & 0x80);
+        if (taken) m = {}, m.message = 0x202, cursor_pos(m.x, m.y);
+        else if (!next_message(c, q, 0, 0, 0, true, m)) {
             wait_for_message(q);
             continue;
         }

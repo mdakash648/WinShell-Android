@@ -14,6 +14,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <string>
@@ -58,6 +59,15 @@ u32 known_type(u32 t) {
     case 174: return kTranslate;
     case 180: return kVisual;
     default: return t + 2000;
+    }
+}
+// A resource that has a mark (command 19) is told of when it is gone: once it is deleted and nothing uses it any more. These
+// types the mark itself gives up, and what is left of them then is the number. As 26H2 numbers them.
+bool given_up_by_mark(u32 t) {
+    if (g_config.build < 26300) t -= t > 174 ? 2 : t > 56 ? 1 : 0;
+    switch (t) {
+    case 1: case 6: case 14: case 16: case 24: case 31: case 61: case 62: case 81: case 99: case 116: case 136: case 153: case 169: case 176: return true;
+    default: return false;
     }
 }
 namespace vis { enum : u32 {
@@ -128,8 +138,28 @@ struct Target : pn::Object {
 };
 
 // What a program made in a channel: a visual, a transform, a surface... Its properties are numbered.
+// The marks of the resources that are gone, for the program to fetch.
+struct Gone {
+    std::mutex mu;  // with it held, nothing else is locked
+    std::deque<u64> marks;
+    void tell(u64 mark) {
+        std::lock_guard lk(mu);
+        marks.push_back(mark);
+    }
+    bool any() {
+        std::lock_guard lk(mu);
+        return !marks.empty();
+    }
+};
+
 struct Resource {
     using Ref = std::shared_ptr<Resource>;
+    ~Resource() { tell(); }
+    u64 mark = 0;
+    std::shared_ptr<Gone> gone;  // with a mark: where it is told
+    void tell() {
+        if (mark) gone->tell(std::exchange(mark, 0));
+    }
     struct Moving {
         Ref how;
         u64 since;
@@ -145,6 +175,8 @@ struct Resource {
     std::vector<Ref> children;               // from the bottom up
     std::shared_ptr<const u8> section;       // of the type kSection
     u64 section_size = 0;
+    bool by_mark = false;  // is given up by its mark
+    bool left = false;     // a copy of what is deleted
 
     Ref ref(u32 k) const {
         auto it = refs.find(k);
@@ -262,6 +294,9 @@ struct Channel : pn::Object {
         auto it = resources.find(id);
         return it == resources.end() ? nullptr : it->second;
     }
+    const std::shared_ptr<Gone> gone = std::make_shared<Gone>();
+    std::vector<std::weak_ptr<Resource>> given_up;  // by their marks, and not told yet
+    void settle();
     std::vector<Resource::Ref> counted;  // trackers and running formulas
     struct Binding {
         Resource::Ref one, other;
@@ -465,6 +500,35 @@ void Channel::lead(Resource& r) {
     }
 }
 
+// The same picture, of resources that are nobody's: what a window shows until the next commit, when the program has deleted it.
+Resource::Ref copy(const Resource::Ref& of, std::unordered_map<const Resource*, Resource::Ref>& done) {
+    if (!of) return nullptr;
+    if (auto it = done.find(of.get()); it != done.end()) return it->second;
+    auto r = done[of.get()] = std::make_shared<Resource>(*of);
+    r->mark = 0;
+    for (auto& [k, v] : r->refs) v = copy(v, done);
+    for (auto& [k, l] : r->lists)
+        for (auto& v : l) v = copy(v, done);
+    for (auto& [k, m] : r->moving) m.how = copy(m.how, done);
+    for (auto& v : r->children) v = copy(v, done);
+    return r;
+}
+
+// After a batch: what nothing uses any more is told of.
+void Channel::settle() {
+    for (auto& [hwnd, root] : roots)
+        if (root && root.use_count() == 1 && !root->left) {
+            std::unordered_map<const Resource*, Resource::Ref> done;
+            root = copy(root, done);
+            root->left = true;
+        }
+    std::erase_if(given_up, [](auto& w) {
+        auto r = w.lock();
+        if (r && r.use_count() == 2) r->tell();  // this one, and the one with its number
+        return !r || !r->mark;
+    });
+}
+
 // Runs a batch of commands and tells how many there were. A command is its number, the resource it
 // is about, and arguments; most have one size.
 u32 Channel::run(u64 at, u64 end) {
@@ -491,6 +555,7 @@ u32 Channel::run(u64 at, u64 end) {
         } else if (op == 2 || op == 3) {
             auto r = std::make_shared<Resource>();
             r->type = known_type(p[op == 2 ? 2 : 4]);
+            r->by_mark = given_up_by_mark(p[op == 2 ? 2 : 4]);
             if (op == 3) {
                 HandleEntry e;
                 if (nt_success(handles().entry(*gp<u64>(at + 8), e))) r->object = e.obj;
@@ -548,6 +613,12 @@ u32 Channel::run(u64 at, u64 end) {
                 for (u32 i = 0; i < p[3]; ++i) l.push_back(get(p[4 + i]));
                 break;
             }
+            case 19:
+                if (r->mark || !*gp<u64>(at + 8)) break;
+                r->mark = *gp<u64>(at + 8);
+                r->gone = gone;
+                if (r->by_mark) given_up.push_back(r);
+                break;
             case 18: r->moving[p[2]] = {get(p[3]), display_clock()}; break;
             case 20: {  // a child, in front of or behind another; without one, at the back or the front
                 auto k = get(p[2]), by = get(p[4]);
@@ -594,7 +665,16 @@ struct Canvas {
     Rect part;  // that is drawn
     std::vector<u32> line = std::vector<u32>(size_t(w));  // a row of a picture, stretched
     std::vector<i32> column = std::vector<i32>(size_t(w));  // which of its pixels each one is, or -1
+    std::vector<u32> swapped = {};  // pixels of a frame that has red first
     float of(const Resource& r, u32 k, float otherwise = 0) { return r.number(k, otherwise, now, moves); }
+    // n pixels of a frame's row from x on, as B8G8R8A8. They are good until the next call.
+    const u32* read(const Frame& f, i32 y, i32 x, i32 n) {
+        const u32* s = f.row(y) + x;
+        if (!f.rgba) return s;
+        if (swapped.size() < size_t(n)) swapped.resize(size_t(n));
+        swap_rb_row(swapped.data(), s, n, 0);
+        return swapped.data();
+    }
 };
 
 // The pixels whose middle is in a box.
@@ -667,7 +747,7 @@ void put(Canvas& cv, const Picture& p) {
         x0 = std::max(x0, -dx), x1 = std::min(x1, f.width - dx), y0 = std::max(y0, -dy), y1 = std::min(y1, f.height - dy);
         for (i32 y = y0; y < y1; ++y) {
             if (x0 >= x1) break;
-            const u32* s = f.row(y + dy) + (x0 + dx);
+            const u32* s = cv.read(f, y + dy, x0 + dx, x1 - x0);
             u32* d = cv.px + size_t(y) * cv.w + x0;
             if (k == 256) over_row(d, s, x1 - x0, solid);
             else
@@ -686,7 +766,7 @@ void put(Canvas& cv, const Picture& p) {
             const i32 py = i32(from.t + v * sy);
             if (v < 0 || v >= h || py < 0 || py >= f.height) continue;
             if (py != last) {
-                const u32* s = f.row(last = py);
+                const u32* s = cv.read(f, last = py, 0, f.width);
                 for (i32 x = x0; x < x1; ++x) {
                     const i32 px = cv.column[size_t(x)];
                     cv.line[size_t(x)] = px < 0 ? 0 : scaled(s[px] | solid, k);
@@ -703,7 +783,7 @@ void put(Canvas& cv, const Picture& p) {
             if (u < 0 || v < 0 || u >= w || v >= h) continue;
             i32 px = i32(from.l + u * sx), py = i32(from.t + v * sy);
             if (px < 0 || py < 0 || px >= f.width || py >= f.height) continue;
-            u32 s = f.row(py)[px] | solid;
+            u32 s = *cv.read(f, py, px, 1) | solid;
             u32& d = cv.px[size_t(y) * cv.w + x];
             d = over_one(k == 256 ? s : scaled(s, k), d);
         }
@@ -929,7 +1009,7 @@ bool Channel::draw() {
                         const i32 w = cv.part.width();
                         const u32 solid = f.opaque ? 0xFF000000 : 0;
                         for (i32 y = cv.part.top; y < cv.part.bottom; ++y) {
-                            const u32* s = f.row(y + dy) + (cv.part.left + dx);
+                            const u32* s = cv.read(f, y + dy, cv.part.left + dx, w);
                             u32* d = cv.px + size_t(y) * cx + cv.part.left;
                             if (solid) over_row(d, s, w, solid);
                             else std::memcpy(d, s, size_t(w) * 4);
@@ -1061,7 +1141,11 @@ static std::shared_ptr<Frame> shared_texture(u64 handle) {
     NTSTATUS s;
     for (auto& o : dxgk::shared_objects(handle, s))
         for (auto& t : o->whole)
-            if (t->memory) return std::make_shared<Frame>(Frame{i32(t->what.width), i32(t->what.height), {}, t, gp<u8>(t->memory), t->what.pitch});
+            if (t->memory) {
+                auto f = std::make_shared<Frame>(Frame{i32(t->what.width), i32(t->what.height), {}, t, gp<u8>(t->memory), t->what.pitch});
+                f->rgba = t->what.format >= 27 && t->what.format <= 29;  // R8G8B8A8 and its kin
+                return f;
+            }
     return nullptr;
 }
 // NtBindCompositionSurface(surface, 1, 0, 0, ?, {.., how many textures@0x9C (32 bits: 0x94), a handle for each}*). A swap chain has
@@ -1115,14 +1199,31 @@ NTSYS(NtDCompositionDestroyChannel) {
     return st::SUCCESS;
 }
 
-// NtDCompositionProcessChannelBatchBuffer(channel, size, commands done* out, resources deleted* out)
+// NtDCompositionProcessChannelBatchBuffer(channel, size, commands done* out, whether marks are there to fetch: a byte, out)
 NTSYS(NtDCompositionProcessChannelBatchBuffer) {
     auto ch = object_as<Channel>(c.arg(0));
     if (!ch) return st::INVALID_HANDLE;
     std::lock_guard lk(ch->mu);
     u32 n = ch->run(ch->batch, ch->batch + std::min<u64>(c.arg32(1), ch->size));
     if (c.arg(2)) *gp<u32>(c.arg(2)) = n;
-    if (c.arg(3)) *gp<u8>(c.arg(3)) = 0;
+    ch->settle();
+    if (c.arg(3)) *gp<u8>(c.arg(3)) = ch->gone->any();
+    return st::SUCCESS;
+}
+
+// NtDCompositionGetDeletedResources(channel, room, marks* out, how many* out): eight at most, and each is told once.
+NTSYS(NtDCompositionGetDeletedResources) {
+    auto ch = object_as<Channel>(c.arg(0));
+    if (!ch) return st::ACCESS_DENIED;
+    const u32 room = c.arg32(1);
+    const u64 to = c.arg(2);
+    if (!room || room > 8 || !to || !c.arg(3)) return st::INVALID_PARAMETER;
+    std::lock_guard lk(ch->gone->mu);
+    auto& marks = ch->gone->marks;
+    u32 n = 0;
+    if (!programs_own(to)) std::fill_n(gp<u64>(to), room, 0);
+    for (; n < room && !marks.empty(); ++n, marks.pop_front()) put_word(to + n * (programs_own(to) ? 4 : 8), marks.front());
+    *gp<u32>(c.arg(3)) = n;
     return st::SUCCESS;
 }
 
@@ -1213,11 +1314,30 @@ NTSYS(NtUserCreateDCompositionHwndTarget) {
 }
 NTSYS(NtUserDestroyDCompositionHwndTarget) { return 1; }
 
-// NtUserGetResizeDCompositionSynchronizationObject(hwnd, handle* out): return a signaled event handle so callers
-// coordinating DComp resize do not receive STATUS_NOT_IMPLEMENTED / an uninitialized handle.
+// Each process can obtain more than one handle for a window. Keep them
+// referring to the same event while a caller holds a handle.
+static std::map<u64, std::weak_ptr<Event>> resize_events;
 NTSYS(NtUserGetResizeDCompositionSynchronizationObject) {
-    if (!window(c.arg(0)) || !c.arg(1)) return 0;
-    put_word(c.arg(1), handles().insert(std::make_shared<Event>(true, true), 0x1F0003));
+    Window* w = window(c.arg(0));
+    if (!w || !AddressSpace::get().writable(c.arg(1), programs_own(c.arg(1)) ? 4 : 8)) return 0;
+    std::erase_if(resize_events, [](const auto& e) { return e.second.expired(); });
+    auto& ref = resize_events[w->hwnd];
+    auto event = ref.lock();
+    if (!event) ref = event = std::make_shared<Event>(true, true);
+    put_word(c.arg(1), handles().insert(event, 0x1F0003));
+    return 1;
+}
+
+NTSYS(NtUserLayoutCompleted) {
+    Window* w = window(c.arg(0));
+    if (!w) return 0;
+    auto it = resize_events.find(w->hwnd);
+    if (it != resize_events.end()) {
+        if (auto event = it->second.lock()) {
+            std::lock_guard lock(wait_mutex());
+            event->set(true);
+        }
+    }
     return 1;
 }
 

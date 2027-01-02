@@ -13,7 +13,7 @@
 
 namespace programs {
 
-static constexpr wchar_t kPins[] = L"Pinned", kTaskbarPins[] = L"TaskbarPinned", kSince[] = L"NewSince";
+static constexpr wchar_t kPins[] = L"Pinned", kSince[] = L"NewSince";
 
 // Windows has no shortcuts for these: they are apps of the Store there, or found by searching.
 static const wchar_t *const kMore[] = {L"notepad.exe", L"winver.exe", L"msinfo32.exe",
@@ -389,68 +389,6 @@ HICON small_icon(const std::wstring &path) {
         SHGetFileInfoW(target.c_str(), 0, &info, sizeof info, SHGFI_ICON | SHGFI_SMALLICON) && info.hIcon)
         return info.hIcon;
     return nullptr;
-}
-
-std::vector<std::wstring> taskbar_pins() {
-    std::vector<std::wstring> out;
-    DWORD type = 0, size = 0;
-    if (RegGetValueW(HKEY_CURRENT_USER, ui::kKey, kTaskbarPins, RRF_RT_REG_MULTI_SZ, &type, nullptr, &size) == ERROR_SUCCESS) {
-        if (size >= sizeof(wchar_t)) {
-            std::vector<wchar_t> data(size / sizeof(wchar_t) + 2, 0);
-            if (RegGetValueW(HKEY_CURRENT_USER, ui::kKey, kTaskbarPins, RRF_RT_REG_MULTI_SZ, nullptr, data.data(), &size) == ERROR_SUCCESS) {
-                for (const wchar_t *p = data.data(); *p; p += lstrlenW(p) + 1) out.push_back(p);
-            }
-        }
-        return out;
-    }
-    wchar_t mine[MAX_PATH] = L"";
-    SHGetFolderPathW(nullptr, CSIDL_PROGRAMS, nullptr, 0, mine);
-    const std::wstring defaults[] = {
-        std::wstring(mine) + L"\\File Explorer.lnk",
-        system_file(L"notepad.exe"),
-    };
-    for (const std::wstring &p : defaults)
-        if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) out.push_back(p);
-    return out;
-}
-
-void set_taskbar_pins(const std::vector<std::wstring> &paths) {
-    std::wstring all;
-    for (const std::wstring &p : paths) {
-        if (!p.empty()) {
-            all += p;
-            all += L'\0';
-        }
-    }
-    all += L'\0';
-    if (all.size() < 2) all += L'\0';
-    RegSetKeyValueW(HKEY_CURRENT_USER, ui::kKey, kTaskbarPins, REG_MULTI_SZ, all.data(), static_cast<DWORD>(all.size() * sizeof(wchar_t)));
-    if (HWND bar = taskbar::window()) PostMessageW(bar, taskbar::kReloadPins, 0, 0);
-}
-
-bool is_taskbar_pinned(const std::wstring &path) {
-    if (path.empty()) return false;
-    const std::wstring target = resolve_target(path);
-    for (const std::wstring &p : taskbar_pins()) {
-        if (same(p, path)) return true;
-        const std::wstring pt = resolve_target(p);
-        if (!target.empty() && !pt.empty() && same(pt, target)) return true;
-    }
-    return false;
-}
-
-void toggle_taskbar_pin(const std::wstring &path) {
-    if (path.empty()) return;
-    std::vector<std::wstring> all = taskbar_pins();
-    const std::wstring target = resolve_target(path);
-    const size_t before = all.size();
-    std::erase_if(all, [&](const std::wstring &p) {
-        if (same(p, path)) return true;
-        const std::wstring pt = resolve_target(p);
-        return !target.empty() && !pt.empty() && same(pt, target);
-    });
-    if (all.size() == before) all.push_back(path);
-    set_taskbar_pins(all);
 }
 
 }

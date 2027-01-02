@@ -64,6 +64,8 @@ struct Endpoint {
     int family = AF_INET, type = SOCK_STREAM, proto = 0;  // the host's
     bool bound = false, listening = false, connected = false, nonblocking = false, connecting = false;
     bool v6only_set = false;  // guest explicitly called setsockopt(IPPROTO_IPV6, IPV6_V6ONLY)
+    bool v6only = true;       // what it said, for a socket of IPv4, which has the option too
+    bool hops_set = false;    // otherwise it is told Windows' number, which is not that of the host
     bool send_closed = false, receive_closed = false;
     bool closed = false;  // the last handle is gone
     int came_back = 0;    // the host's error for a datagram that was sent: the next receive gives it to the program
@@ -258,18 +260,19 @@ std::string address_text(const sockaddr_storage& a) {
 void finish(Request& r, NTSTATUS s, u64 info) {  // net_mutex may be held, wait_mutex not
     auto f = r.file.lock();
     std::lock_guard lk(wait_mutex());
+    const u64 own = r.apc ? r.iosb.own() : 0;
+    if (f && !f->synchronous()) r.iosb.direct();
     r.iosb.put(s, info);
     if (r.event) r.event->set(true);
     if (f) f->io_done = true;
     if (r.apc) {
-        if (auto th = r.thread.lock()) th->apcs.push_back(Apc{r.apc, r.apc_ctx, r.iosb.at, 0});
+        if (auto th = r.thread.lock()) th->apcs.push_back(Apc{r.apc, r.apc_ctx, own, 0}), wake_thread(*th);
     } else if (r.port && r.apc_ctx) {
         iocp_post(r.port.get(), r.port_key, r.apc_ctx, s, info);
     }
     r.done = true;
     r.result = s;
-    if (r.apc) return wake_waiters();
-    // The event and the port have woken theirs. Not everyone: a service's threads all wait, and its sockets are busy.
+    // The event, the port and the APC's thread have woken theirs. Not everyone: a service's threads all wait, and its sockets are busy.
     if (f) wake_object(*f);
     if (r.sync_wait) wait_cv().notify_all();
 }
@@ -868,6 +871,16 @@ NTSTATUS transport_ioctl(const Io& io, Endpoint& ep, u64 in, u32 in_len, u64 out
     if (in_len < (g_wow ? 0x18 : 0x20)) return st::INVALID_PARAMETER;
     u32 kind = *gp<u32>(in), level = *gp<u32>(in + 4), code = *gp<u32>(in + 8);
     const u64 data = Fields{in}.word(16, 16), data_len = Fields{in}.word(24, 20);
+    // Sockets of IPv4 have IPv6's options too, and one number of hops is for both.
+    const bool hops = (level == 0 || level == 41) && code == 4;
+    if (hops) level = ep.family == AF_INET6 ? 41 : 0;
+    if (level == 41 && code == 27 && ep.family == AF_INET && (kind == 1 || kind == 2)) {
+        if (!data && kind == 1) return st::INVALID_PARAMETER;
+        if (kind == 1) return ep.v6only = data_len && *gp<u8>(data), done(io, st::SUCCESS);
+        const u32 now = ep.v6only, w = std::min<u32>(out_len, ep.stream() ? 4 : 1);
+        if (out && w) std::memcpy(gp<void>(out), &now, w);
+        return done(io, st::SUCCESS, w);
+    }
     const Option* o = option_of(level, code);
     if (kind == 1) {  // setsockopt
         if (!o) {
@@ -893,6 +906,7 @@ NTSTATUS transport_ioctl(const Io& io, Endpoint& ep, u64 in, u32 in_len, u64 out
         socklen_t n = data && data_len > 4 ? static_cast<socklen_t>(data_len) : sizeof v;
         if (setsockopt(ep.fd, o->host_level, o->host_name, p, n) != 0) return net_status(errno);
         if (o->host_level == IPPROTO_IPV6 && o->host_name == IPV6_V6ONLY) ep.v6only_set = true;
+        if (hops) ep.hops_set = true;
         return done(io, st::SUCCESS);
     }
     if (kind == 2) {  // getsockopt
@@ -925,7 +939,8 @@ NTSTATUS transport_ioctl(const Io& io, Endpoint& ep, u64 in, u32 in_len, u64 out
             v /= 2;  // Linux reports twice what was set
         if (o->host_level == SOL_SOCKET && o->host_name == SO_ERROR)
             v = wsa_error(v);
-        u32 w = std::min<u32>(out_len, 4);
+        if (hops && !ep.hops_set) v = 128;
+        u32 w = std::min<u32>(out_len, level == 41 && code == 27 && !ep.stream() ? 1 : 4);
         if (out && w) std::memcpy(gp<void>(out), &v, w);
         return done(io, st::SUCCESS, w);
     }

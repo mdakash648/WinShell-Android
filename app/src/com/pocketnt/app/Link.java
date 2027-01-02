@@ -43,6 +43,11 @@ final class Link {
         /** A part of the frame changed, or the frame is new. */
         default void onFrame(Bitmap frame) { }
 
+        /** The same, of which only this part is new. */
+        default void onFrame(Bitmap frame, Rect changed) {
+            onFrame(frame);
+        }
+
         /** Where the caret is, and the window it is in; empty when there is none. */
         default void onCaret(Rect caret, Rect window) { }
 
@@ -96,6 +101,9 @@ final class Link {
 
         /** A program records sound. */
         default void onRecording() { }
+
+        /** A program uses the camera. */
+        default void onCamera() { }
 
         /** A program needs the screen to stay on, as for a video, or no more. */
         default void onStayAwake(boolean on) { }
@@ -165,6 +173,11 @@ final class Link {
         send(hello());
     }
 
+    /** Whether this picture is as large as was asked for. A window that cannot be sized may need more, and a game may have set less. */
+    synchronized boolean fits(Bitmap picture) {
+        return picture.getWidth() >= width && picture.getHeight() >= height;
+    }
+
     private synchronized String hello() {
         return (window == 0 ? "z " : "v " + window + " ") + width + " " + height + (dpi > 0 ? " " + dpi : "");
     }
@@ -201,6 +214,11 @@ final class Link {
     /** What the display shows, null before there is anything. */
     Bitmap frame() {
         return frame;
+    }
+
+    /** Whether a part of the desktop comes from the GPU, without a copy. Only a hardware canvas can draw that. */
+    boolean direct() {
+        return directFrame != null;
     }
 
     /** Draws that frame where it is on the desktop, of which one pixel is sx by sy large and begins at x, y. */
@@ -322,7 +340,7 @@ final class Link {
             stale[i].setEmpty();
         }
         ringAt = 0;
-        frame = ring[0];
+        frame = null;
     }
 
     private static Bitmap blank(int w, int h) {
@@ -433,7 +451,8 @@ final class Link {
                 break;
             }
             case 'a':
-                listener.onRecording();
+                if (numbers(line)[0] == 2) listener.onCamera();
+                else listener.onRecording();
                 break;
             case 'y':
                 listener.onStayAwake(numbers(line)[0] != 0);
@@ -491,7 +510,7 @@ final class Link {
 
     /** Copies a part of the shared frame into a free bitmap of the triple-buffered ring, and shows it. */
     private void copy(int x, int y, int w, int h) {
-        if (raw == null || frame == null || w <= 0 || h <= 0) return;
+        if (raw == null || w <= 0 || h <= 0) return;
         final boolean fullRgba = rgba && stride == frameW
                 && ((x == 0 && y == 0 && w == frameW && h == frameH) || (long) w * h * 2 >= (long) frameW * frameH);
         Rect changed = fullRgba ? new Rect(0, 0, frameW, frameH) : new Rect(x, y, x + w, y + h);
@@ -566,7 +585,7 @@ final class Link {
             ringAt = nextIdx;
             frame = target;
         }
-        listener.onFrame(frame);
+        listener.onFrame(frame, changed);
     }
 
     private int buttonsTold;
@@ -643,9 +662,9 @@ final class Link {
         send("t " + s.replace("\n", ""));
     }
 
-    /** The phone has another network now, or a VPN has come or gone. */
-    void networkChanged(long network) {
-        send("N " + network);
+    /** The phone has another network now, or a VPN has come or gone. The gateway is an IPv4 address, or empty. */
+    void networkChanged(long network, String gateway) {
+        send("N " + network + " " + gateway);
     }
 
     void battery(int state) {
@@ -663,6 +682,10 @@ final class Link {
     /** Replaces the session's live removable volume table (tab-separated letter, path, label triples). */
     void volumes(String tabSeparatedEntries) {
         send(tabSeparatedEntries == null || tabSeparatedEntries.isEmpty() ? "V" : "V\t" + tabSeparatedEntries);
+    }
+
+    void phoneStatus(String line) {
+        send("S " + line);
     }
 
     /** What a game controller has pressed, see Gamepads. */

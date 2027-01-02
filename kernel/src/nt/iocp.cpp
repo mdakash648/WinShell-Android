@@ -44,15 +44,27 @@ struct IoCompletion : Object {
     u32 waiters = 0;  // threads blocked in a remove
     u64 window = 0;   // of a thread's message queue: hears of packets by a message
     bool told = false;  // it has, and has not looked yet
+    bool closed = false;  // a handle to it was, and no other one has been seen since
     bool waitable() const override { return true; }
     bool signaled(Thread*) const override { return !queue.empty(); }
 };
 
+struct WaitPacket;
+struct PacketWait {  // its place among those who wait for the target
+    std::weak_ptr<WaitPacket> packet;
+    std::vector<std::shared_ptr<Object>> target;
+    Waiter waiter;
+};
+
 struct WaitPacket : Object {
     WaitPacket() : Object(ObjType::WaitCompletionPacket) {}
+    ~WaitPacket() override {
+        if (port) async_cv().notify_all();  // closed while it waits: its place goes
+    }
     // Set while associated: when target becomes signaled, packet goes to port.
     std::shared_ptr<IoCompletion> port;
     std::shared_ptr<Object> target;
+    PacketWait* wait = nullptr;
     Packet packet;
     std::weak_ptr<IoCompletion> queued_on;  // where the signaled packet went
     u64 tag = 0;
@@ -95,7 +107,7 @@ struct WorkerFactory : Object {
 };
 
 struct AsyncState {
-    std::vector<std::weak_ptr<WaitPacket>> packets;
+    std::vector<std::unique_ptr<PacketWait>> packets;
     std::vector<std::weak_ptr<Timer>> timers;
     std::vector<std::weak_ptr<WorkerFactory>> factories;
     std::vector<std::weak_ptr<IoCompletion>> queues;  // ports with a window
@@ -145,7 +157,7 @@ bool poll(Clock::time_point& next, std::vector<std::pair<std::shared_ptr<WorkerF
                         // PTIMER_APC_ROUTINE(Context, LowTime, HighTime)
                         u64 ft = system_time_100ns();
                         th->apcs.push_back({t->apc_routine, t->apc_context, ft & 0xFFFFFFFF, ft >> 32});
-                        wake_waiters();
+                        wake_thread(*th);
                     }
                 }
                 if (t->period_100ns > 0) {
@@ -163,23 +175,22 @@ bool poll(Clock::time_point& next, std::vector<std::pair<std::shared_ptr<WorkerF
         ++i;
     }
     for (size_t i = 0; i < as.packets.size();) {
-        auto p = as.packets[i].lock();
-        if (!p || !p->port) {
-            as.packets[i] = as.packets.back();
+        auto p = as.packets[i]->packet.lock();
+        if (!p) {
+            std::swap(as.packets[i], as.packets.back());
             as.packets.pop_back();
             continue;
         }
-        ke::Guard g(p->target->cell != nullptr);
-        if (p->target->signaled(nullptr)) {
-            p->target->consume(nullptr);
+        if (as.packets[i]->waiter.take()) {
             p->tag = p->packet.tag = next_tag();
             p->queued_on = p->port;
             p->port->queue.push_back(p->packet);
             wake_port(*p->port);
             p->port.reset();
             p->target.reset();
+            p->wait = nullptr;
             changed = true;
-            as.packets[i] = as.packets.back();
+            std::swap(as.packets[i], as.packets.back());
             as.packets.pop_back();
             continue;
         }
@@ -298,6 +309,7 @@ NTSTATUS remove_packets(Call& c, IoCompletion& port, u64 out, u32 max, u32* got,
     port.waiters++;
     Waiter waiter;
     waiter.port = &port;
+    waiter.thread = c.th;
     NTSTATUS result = st::SUCCESS;
     for (;;) {
         if (!port.queue.empty()) {
@@ -328,7 +340,10 @@ NTSTATUS remove_packets(Call& c, IoCompletion& port, u64 out, u32 max, u32* got,
             result = st::THREAD_IS_TERMINATING;
             break;
         }
-        if (factory && factory->shutdown) {
+        // A pool's workers wait for its factory, and go on without a handle to the port: files and timers still send packets there.
+        // For the others it ends with the last handle. They look for one here, as it can be copied while it is closed.
+        if (!factory && port.closed) port.closed = !handles().holds(&port);
+        if (factory ? factory->shutdown : port.closed) {
             result = 0x80;  // STATUS_ABANDONED: the worker ends
             break;
         }
@@ -364,8 +379,8 @@ void post(IoCompletion& port, const Packet& p) {  // wait_mutex() held
 }  // namespace
 
 bool async_shared() {
-    for (auto& weak : async().packets)
-        if (auto p = weak.lock(); p && p->port && p->target && p->target->shared()) return true;
+    for (auto& wait : async().packets)
+        if (wait->target[0]->shared()) return true;
     return false;
 }
 
@@ -375,6 +390,13 @@ void iocp_post(Object* port, u64 key, u64 apc, u64 status, u64 information) {
 
 void iocp_forget(Object* port, u64 key) {
     std::erase_if(static_cast<IoCompletion*>(port)->queue, [&](const Packet& p) { return p.key == key && !p.tag; });
+}
+
+void iocp_closed(Object* port) {
+    auto& p = *static_cast<IoCompletion*>(port);
+    std::lock_guard lk(wait_mutex());
+    p.closed = true;
+    for (u32 n = p.waiters; n; --n) wake_port(p);  // each wakes one
 }
 
 // ---- I/O completion ports ------------------------------------------------------------------
@@ -534,7 +556,15 @@ NTSYS(NtAssociateWaitCompletionPacket) {
     wp->port = port;
     wp->target = target;
     target->watched = true;
-    async().packets.push_back(wp);
+    auto wait = std::make_unique<PacketWait>();
+    wait->packet = wp;
+    wait->target = {target};
+    wait->waiter.objects = &wait->target;
+    wait->waiter.takes = wait->waiter.packet = true;
+    wait->waiter.packet_of = wp;
+    wait->waiter.join();
+    wp->wait = wait.get();
+    async().packets.push_back(std::move(wait));
     kick();
     return st::SUCCESS;
 }
@@ -547,6 +577,9 @@ NTSYS(NtCancelWaitCompletionPacket) {
     bool remove_signaled = c.flag(1);
     std::lock_guard lk(wait_mutex());
     if (wp->port) {  // still waiting: cancelled before the signal
+        if (wp->wait->waiter.give_up() && !remove_signaled) return st::PENDING;  // no: the packet is about to be queued
+        std::erase_if(async().packets, [&](auto& w) { return w.get() == wp->wait; });
+        wp->wait = nullptr;
         wp->port.reset();
         wp->target.reset();
         return st::SUCCESS;

@@ -88,7 +88,9 @@ u32 channel(u32 v, u32 mask) {
     int low = __builtin_ctz(mask), bits = 32 - __builtin_clz(mask) - low;
     v = (v & mask) >> low;
     if (bits >= 8) return v >> (bits - 8) & 0xFF;
-    return v * 255 / ((1u << bits) - 1);
+    u32 out = v << (8 - bits);  // the bits from the top again in the place of those that there are not, as Windows reads them
+    for (int n = bits; n < 8; n *= 2) out |= out >> n;
+    return out;
 }
 u32 to_channel(u32 v, u32 mask) {
     if (!mask) return 0;
@@ -264,8 +266,9 @@ std::shared_ptr<Bitmap> decode(const Dib& d, u64 bits, i32 rows, u32 bytes) {
     return b;
 }
 
-// A memory DC around a bitmap, for one blit; not in the handle table.
-void around(Dc& d, const std::shared_ptr<Bitmap>& b) {
+// A memory DC around the pixels of a DIB, for one blit; not in the handle table.
+void around(Dc& d, const std::shared_ptr<Bitmap>& b, const Dib& from) {
+    b->colors = from.palette;  // without them one of 1 bit would be drawn in the text and the background colour
     d.surface = b;
     d.memory = true;
     d.clips.push_back(Rect{0, 0, b->width, b->height});
@@ -286,12 +289,17 @@ void Bitmap::load() {
 
 void Bitmap::store(i32 top, i32 bottom) {
     std::vector<u16> old(keeps ? size_t(width) : 0);
+    std::vector<u8> before(bpp == 8 ? size_t(width) : 0);
     for (i32 y = std::max(top, 0); y < std::min(bottom, height); ++y) {
         u16* row = reinterpret_cast<u16*>(dib_row(y));
         if (keeps) std::memcpy(old.data(), row, old.size() * 2);
+        if (bpp == 8) std::memcpy(before.data(), row, before.size());
         write_row(dib_row(y), width, bpp, colors, masks, pixels.data() + size_t(y) * width);
         for (size_t x = 0; x < old.size(); ++x)
             if (row[x] == (old[x] & 0x7FFF)) row[x] = old[x];
+        // Of two places in the table with one colour, a pixel that was not drawn on keeps its own.
+        for (i32 x = 0; x < i32(before.size()); ++x)
+            if (const u8 was = before[x], is = dib_row(y)[x]; was != is && was < colors.size() && is < colors.size() && colors[was] == colors[is]) dib_row(y)[x] = was;
     }
 }
 
@@ -484,7 +492,7 @@ NTSYS(NtGdiSetDIBitsToDeviceInternal) {
     i32 start = i32(c.arg32(7)), scans = std::min(i32(c.arg32(8)), f.height);
     auto b = decode(f, c.arg(9), scans, c.arg32(12));
     Dc src;
-    around(src, b);
+    around(src, b, f);
     i32 cx = i32(c.arg32(3)), cy = i32(c.arg32(4));
     // ySrc counts from the bottom of a bottom-up image; `start` is the first line given.
     i32 top = f.bottom_up ? f.height - i32(c.arg32(6)) - cy : i32(c.arg32(6));
@@ -501,7 +509,7 @@ NTSYS(NtGdiStretchDIBitsInternal) {
     i32 cys = i32(c.arg32(8)), ys = i32(c.arg32(6));
     auto b = decode(f, c.arg(9), f.height, c.arg32(14));
     Dc src;
-    around(src, b);
+    around(src, b, f);
     if (f.bottom_up && cys > 0) ys = f.height - ys - cys;
     blit(*d, i32(c.arg32(1)), i32(c.arg32(2)), i32(c.arg32(3)), i32(c.arg32(4)), &src, i32(c.arg32(5)), ys,
          i32(c.arg32(7)), cys, c.arg32(12));

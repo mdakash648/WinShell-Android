@@ -17,11 +17,13 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -61,6 +63,43 @@ void ends(int sig, siginfo_t*, void*) {
 
 bool g_say = false;  // POCKETNT_VK_DIAG=1: what it found, and calls that fail
 
+// ---- a driver that was chosen in place of the phone's own ----
+//
+// It is given up after two programs that crashed or hung before it had drawn anything (vk_loader.cpp). It has drawn something once the
+// GPU has done three pieces of work after a pipeline was used: to copy pictures into its memory is not enough. Who shows a window waits for
+// a fence with each picture.
+
+std::atomic<bool> g_unproven{false}, g_drew{false}, g_lost{false};
+std::atomic<int> g_calls{0};  // that the driver is in
+std::mutex g_sent_lock;
+std::set<VkFence> g_sent;  // with work that the GPU may not have done yet
+int g_done = 0;
+
+void sent(VkFence f) {
+    std::lock_guard g(g_sent_lock);
+    g_sent.insert(f);
+}
+void came(VkDevice d, uint32_t n, const VkFence* all, bool every) {
+    if (!g_unproven) return;
+    std::lock_guard g(g_sent_lock);
+    for (uint32_t i = 0; i < n; ++i)
+        if (g_sent.count(all[i]) && (every || n == 1 || vk.GetFenceStatus(d, all[i]) == VK_SUCCESS)) g_sent.erase(all[i]), ++g_done;
+    if (g_done >= 3) host_settle(true), g_unproven = false;
+}
+
+decltype(vk.QueueSubmit) g_submit;
+decltype(vk.QueueSubmit2) g_submit2;
+VkResult VKAPI_PTR submit(VkQueue q, uint32_t n, const VkSubmitInfo* p, VkFence f) {
+    const VkResult r = g_submit(q, n, p, f);
+    if (g_unproven && g_drew && r == VK_SUCCESS && f && std::any_of(p, p + n, [](auto& s) { return s.commandBufferCount; })) sent(f);
+    return r;
+}
+VkResult VKAPI_PTR submit2(VkQueue q, uint32_t n, const VkSubmitInfo2* p, VkFence f) {
+    const VkResult r = g_submit2(q, n, p, f);
+    if (g_unproven && g_drew && r == VK_SUCCESS && f && std::any_of(p, p + n, [](auto& s) { return s.commandBufferInfoCount; })) sent(f);
+    return r;
+}
+
 void load_device(VkDevice d) {
     // Those of the driver itself are quicker, and it alone knows its newer extensions.
 #define LOAD(n, level) \
@@ -71,6 +110,9 @@ void load_device(VkDevice d) {
     if (!vk.n) vk.n = reinterpret_cast<decltype(vk.n)>(vk.GetDeviceProcAddr(d, "vk" #a));
     PNT_VK_ALIASES(OTHER)
 #undef OTHER
+    if (!g_unproven) return;
+    g_submit = std::exchange(vk.QueueSubmit, submit);
+    if (vk.QueueSubmit2) g_submit2 = std::exchange(vk.QueueSubmit2, submit2);
 }
 void load_instance() {
 #define LOAD(n, level) vk.n = reinterpret_cast<decltype(vk.n)>(host_call("vk" #n));
@@ -334,12 +376,22 @@ bool has(const std::vector<VkExtensionProperties>& all, const char* name) {
 
 // A driver that fails without a reason gets the shaders once more in other words (spirv.hpp). These stand between the calls and the driver.
 spirv::Modules g_modules;
+bool g_own_textures = false;
 decltype(vk.CreateShaderModule) g_make_module;
 decltype(vk.DestroyShaderModule) g_drop_module;
 decltype(vk.CreateComputePipelines) g_make_compute;
 decltype(vk.CreateGraphicsPipelines) g_make_graphics;
 
 VkResult VKAPI_PTR make_module(VkDevice d, const VkShaderModuleCreateInfo* i, const VkAllocationCallbacks* a, VkShaderModule* m) {
+    // Where the compiler would take this process with it, a second try is too late.
+    if (g_own_textures) {
+        if (const spirv::Code code = spirv::own_textures(i->pCode, i->codeSize / 4); !code.empty()) {
+            VkShaderModuleCreateInfo other = *i;
+            other.codeSize = code.size() * 4;
+            other.pCode = code.data();
+            if (g_make_module(d, &other, a, m) == VK_SUCCESS) return g_modules.add(*m, code.data(), code.size()), VK_SUCCESS;
+        }
+    }
     const VkResult r = g_make_module(d, i, a, m);
     if (r == VK_SUCCESS) g_modules.add(*m, i->pCode, i->codeSize / 4);
     return r;
@@ -352,6 +404,11 @@ void VKAPI_PTR drop_module(VkDevice d, VkShaderModule m, const VkAllocationCallb
 
 template <class Info, class Make>
 VkResult pipelines(VkDevice d, VkPipelineCache cache, uint32_t n, const Info* p, VkPipeline* out, Make make) {
+    static const bool keep = getenv("POCKETNT_FAILED_SPIRV");
+    for (uint32_t i = 0; keep && i < n; ++i) {  // a driver that ends leaves the last ones behind
+        if constexpr (requires { p->pStages; }) g_modules.keep(p[i].pStages, p[i].stageCount, "last");
+        else g_modules.keep(&p[i].stage, 1, "last");
+    }
     VkResult all = make(d, cache, n, p, nullptr, out);
     if (all != VK_ERROR_UNKNOWN) return all;
     all = VK_SUCCESS;
@@ -439,7 +496,8 @@ VkResult make_device(VkPhysicalDevice pd, const VkDeviceCreateInfo& asked, VkDev
     load_device(*out);
     VkPhysicalDeviceProperties of{};
     vk.GetPhysicalDeviceProperties(pd, &of);
-    if (of.vendorID == spirv::kPowerVR && vk.CreateShaderModule != make_module) {
+    g_own_textures = of.vendorID == spirv::kMali;
+    if ((of.vendorID == spirv::kPowerVR || g_own_textures || getenv("POCKETNT_FAILED_SPIRV")) && vk.CreateShaderModule != make_module) {
         g_make_module = std::exchange(vk.CreateShaderModule, make_module);
         g_drop_module = std::exchange(vk.DestroyShaderModule, drop_module);
         g_make_compute = std::exchange(vk.CreateComputePipelines, make_compute);
@@ -503,7 +561,8 @@ T& said(T& r) {
     return r;
 }
 VkResult& said(VkResult& r) {
-    if (r < 0 && g_say) fprintf(stderr, "[vulkan] %s: %d\n", kNames[size_t(t_call)], int(r));
+    static std::atomic<bool> lost{false};  // a lost device is always said, once
+    if (r < 0 && (g_say || (r == VK_ERROR_DEVICE_LOST && !lost.exchange(true)))) fprintf(stderr, "[vulkan] %s: %d\n", kNames[size_t(t_call)], int(r));
     return r;
 }
 
@@ -540,6 +599,8 @@ bool commands(VkCommandBuffer cmd, const uint8_t* p, size_t n, VkResult& r) {
             if (r != VK_SUCCESS) return true;
         } else if (!carried(t_call, c, nothing, cmd)) {
             fprintf(stderr, "[vulkan] %s was not understood\n", kNames[call]);
+        } else if (t_call == Call::CmdBindPipeline && g_unproven) {
+            g_drew = true;
         }
     }
     t_call = Call::EndCommandBuffer;
@@ -607,7 +668,7 @@ bool own(Call call, Get& c, Put<false>& out, bool& done) {
     case Call::DestroyDevice: {
         c.handle(d);
         if (c.failed || !d) return false;
-        vk.DeviceWaitIdle(d);
+        if (vk.DeviceWaitIdle(d) != VK_SUCCESS) g_lost = true;
         {
             std::lock_guard g(g_memory_lock);
             for (auto i = g_memory.begin(); i != g_memory.end();) {
@@ -754,7 +815,7 @@ bool own(Call call, Get& c, Put<false>& out, bool& done) {
         c.raw(time);
         if (c.failed) return false;
         r = vk.WaitForFences(d, n, all, every, time);
-        if (r == VK_SUCCESS) from_gpu();
+        if (r == VK_SUCCESS) from_gpu(), came(d, n, all, every);
         out.raw(r);
         return true;
     }
@@ -798,6 +859,11 @@ bool own(Call call, Get& c, Put<false>& out, bool& done) {
 }
 
 bool run(Call call, Get& c, Put<false>& out) {
+    struct In {
+        const bool counts = g_unproven;
+        In() { if (counts) ++g_calls; }
+        ~In() { if (counts) --g_calls; }
+    } in;
     t_call = call;
     if (call == Call::QueueSubmit || call == Call::QueueSubmit2) to_gpu();
     bool done = false;
@@ -895,11 +961,26 @@ void give_descriptor(const MapRequest& r) {
     if (fd >= 0) close(fd);
 }
 
+// The program has ended. One whose driver hangs is ended, too, by who waits for it. So this is an end in order only if the driver comes out
+// of its calls, and the GPU gets done with its work: if not, the alarm ends this process, and the driver stays counted.
+[[noreturn]] void end() {
+    if (g_unproven) {
+        alarm(10);  // a pipeline may take seconds
+        while (g_calls) usleep(5000);
+        t_call = Call::DeviceWaitIdle;
+        std::lock_guard g(g_devices_lock);
+        for (auto& [d, q] : g_first)
+            if (vk.DeviceWaitIdle(d) != VK_SUCCESS) g_lost = true;
+        if (!g_lost) host_settle(false);
+    }
+    _exit(0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "--probe")) {
-        if (!host_start()) return puts("no"), 1;
+        if (!host_start(false)) return puts("no"), 1;
         host_describe();
         return puts("ok"), 0;
     }
@@ -909,7 +990,8 @@ int main(int argc, char** argv) {
     auto* header = static_cast<Header*>(p);
     auto* channels = reinterpret_cast<Channel*>(static_cast<uint8_t*>(p) + kHeaderBytes);
     header->version = kProtocolVersion;
-    const bool good = host_start();
+    const bool good = host_start(true);
+    g_unproven = good && host_counted();
     struct sigaction s {};
     s.sa_sigaction = ends;
     s.sa_flags = SA_SIGINFO | SA_RESETHAND;
@@ -929,5 +1011,5 @@ int main(int argc, char** argv) {
         if (n != sizeof r) break;  // the program has ended
         give_descriptor(r);
     }
-    _exit(0);
+    end();
 }

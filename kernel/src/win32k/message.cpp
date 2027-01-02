@@ -19,6 +19,9 @@ namespace pn::win32k {
 // with the delivered message even if the mouse has moved since then.
 static thread_local bool pointer_enabled;
 static thread_local Msg pointer_message;
+static void forget_pointer_sample() {
+    pointer_message = {};
+}
 NTSYS(NtUserGetPointerDeviceRects) {
     auto& vm = AddressSpace::get();
     if (c.arg(0) != ~0ull || !vm.writable(c.arg(1), sizeof(Rect)) || !vm.writable(c.arg(2), sizeof(Rect))) return 0;
@@ -27,8 +30,13 @@ NTSYS(NtUserGetPointerDeviceRects) {
 }
 NTSYS(NtUserGetPointerInfoList) {
     auto& vm = AddressSpace::get();
-    if (!pointer_enabled || !pointer_message.hwnd || c.arg32(0) != 1 || c.arg32(1) != 1 ||
-        c.arg32(4) != 96 || !vm.writable(c.arg(5), sizeof(u32)) || !vm.writable(c.arg(6), sizeof(u32))) return 0;
+    auto fail = [&](u32 error) -> u64 { set_last_error(c, error); return 0; };
+    Window* consumer = window(pointer_message.hwnd);
+    if (!consumer || consumer->hwnd != pointer_message.hwnd || consumer->dead || consumer->destroying ||
+        consumer->pid != current_pid() || consumer->tid != w32(c).tid ||
+        c.arg32(0) != 1 || c.arg32(1) != 1 || c.arg32(4) != 96) return fail(87);
+    if (!vm.readable(c.arg(5), sizeof(u32)) || !vm.readable(c.arg(6), sizeof(u32)) ||
+        !vm.writable(c.arg(5), sizeof(u32)) || !vm.writable(c.arg(6), sizeof(u32))) return fail(998);
     // The native win32u entry takes the 96-byte layout. A differently sized
     // caller was rejected above; never infer its pointer width from the process.
     auto& m = pointer_message;
@@ -43,9 +51,10 @@ NTSYS(NtUserGetPointerInfoList) {
     };
     static_assert(sizeof(Info) == 96);
     bool space = *gp<u32>(c.arg(5)) && *gp<u32>(c.arg(6));
+    if (c.arg(7) && !space) return fail(122);
+    if (c.arg(7) && !vm.writable(c.arg(7), sizeof(Info))) return fail(998);
     *gp<u32>(c.arg(5)) = *gp<u32>(c.arg(6)) = 1;
     if (!c.arg(7)) return 1;
-    if (!space || !vm.writable(c.arg(7), sizeof(Info))) return 0;
     const bool pressed = down || (!up && (m.wParam & 1));
     const Info sample{4,1,m.time,0x2002u | (pressed ? 0x14u : 0) | (down ? 0x10000u : up ? 0x40000u : 0x20000u),
         ~0ull,m.hwnd,m.x,m.y,0,0,m.x,m.y,0,0,m.time,1,0,u32(m.wParam),0,down?1u:up?2u:0u,0};
@@ -127,7 +136,7 @@ u32 queue_bits(Queue& q) {
     u64 t = now_ms();
     for (auto& tm : q.timers)
         if (tm.due <= t) b |= QS_TIMER;
-    if ((q.track_flags & 1) && q.hover_due && t >= q.hover_due) b |= QS_TIMER;
+    if ((q.track_flags & 1) && t >= q.hover_due) b |= QS_TIMER;
     return b;
 }
 
@@ -138,7 +147,7 @@ u32 fresh_bits(Queue& q) {
     const u64 t = now_ms();
     for (auto& tm : q.timers)
         if (tm.due <= t && tm.due > q.timers_seen) b |= QS_TIMER;
-    if ((q.track_flags & 1) && q.hover_due && t >= q.hover_due) b |= QS_TIMER;
+    if ((q.track_flags & 1) && t >= q.hover_due) b |= QS_TIMER;
     return b;
 }
 void looked_at(Queue& q, u32 bits) {
@@ -173,6 +182,12 @@ void set_process_layout(u32 pid, u32 klid) {
         }
 }
 
+bool layout_in_use(u32 klid) {
+    for (auto& [tid, q] : queues().by_tid)
+        if (q->layout == klid) return true;
+    return false;
+}
+
 std::vector<u32> gui_processes() {
     std::vector<u32> out;
     for (auto& [tid, q] : queues().by_tid)
@@ -194,6 +209,7 @@ void process_gone(u32 pid) {
     menus_gone(pid);
     cursors_gone(pid);
     accels_gone(pid);
+    proc_handles_gone(pid);
     mode_gone(pid);
 }
 
@@ -263,8 +279,11 @@ void find_narrow_procedures() {
     if (!g_pfn_a || !g_pfn_w) return;
     // The same addresses: the 32-bit ntdll.dll is at the same place in every process, and nobody else reads these.
     const u64 psi = server_info();
-    std::memcpy(gp<void>(psi + srv::apfnClientA), gp<void>(g_pfn_a), 24 * 8);
-    std::memcpy(gp<void>(psi + srv::apfnClientW), gp<void>(g_pfn_w), 24 * 8);
+    // What user32 finds in these it takes for both kinds of program, and does not ask for the other's: on Windows that is so for DefWindowProc alone.
+    for (u32 i : {1, 4, 5}) {
+        *gp<u64>(psi + srv::apfnClientA + 8 * i) = *gp<u64>(g_pfn_a + 8 * i);
+        *gp<u64>(psi + srv::apfnClientW + 8 * i) = *gp<u64>(g_pfn_w + 8 * i);
+    }
     std::memcpy(gp<void>(psi + srv::apfnClientWorker), gp<void>(g_pfn_w + 24 * 8), 11 * 8);
     std::memcpy(gp<void>(psi + srv::apfnClientNtdll), gp<void>(g_pfn_w + 24 * 8), 18 * 8);
 }
@@ -358,6 +377,20 @@ u64 call_client_proc(Call& c, Window* w, u64 proc, bool ansi, u32 msg, u64 wp, u
     return r;
 }
 
+// WM_COPYGLOBALDATA: when a program posts WM_DROPFILES to a window of another one, user32 sends this first, and posts what comes back: memory
+// of the receiver with the same content, which DragFinish there frees. user32 makes it; the window itself does not see the message.
+static u64 copy_global(Call& c, u64 size, u64 data) {
+    const struct {
+        u32 size, captured;
+        u64 count, pad[3];
+        u64 bytes, data;
+    } in{sizeof in, 0, 0, {}, size, data};
+    std::vector<u8> out;
+    u64 handle = 0;
+    if (nt_success(user_callback(c, CB_fnCOPYGLOBALDATA, &in, sizeof in, &out)) && out.size() >= 8) std::memcpy(&handle, out.data(), 8);
+    return handle;
+}
+
 bool receive_sent(Call& c, Queue& q) {
     bool any = false;
     q.looked = now_ms();
@@ -377,7 +410,7 @@ bool receive_sent(Call& c, Queue& q) {
         case Sent::Callback:
             if (w) {
                 any = true;
-                u64 r = call_proc(c, w, s->msg, s->wp, s->lp);
+                u64 r = s->msg == 0x49 && in_session(s->lp) ? copy_global(c, s->wp, s->lp) : call_proc(c, w, s->msg, s->wp, s->lp);
                 s = q.handling[depth];  // ReplyMessage puts another one here
                 s->result = r;
             }
@@ -450,6 +483,10 @@ struct Marshal {
         case 0x143: case 0x14A: case 0x14C: case 0x14D: case 0x158:  // CB_ADDSTRING ...
         case 0x180: case 0x181: case 0x18C: case 0x18F: case 0x1A2:  // LB_ADDSTRING ...
             text();
+            break;
+        case 0x49:                                    // WM_COPYGLOBALDATA
+            shm = heap_alloc(wp = std::min<u64>(wp, 16 << 20));
+            std::memcpy(gp<void>(shm), gp<void>(lp), wp);
             break;
         case 0x0D:                                    // WM_GETTEXT
             back = static_cast<u32>(std::min<u64>(wp, 0x10000) * 2);
@@ -592,6 +629,7 @@ static void watch_notify(Window* w, u32 msg, u64 lp) {
 u64 send_message(Call& c, Window* w, u32 msg, u64 wp, u64 lp, u32 timeout_ms, bool* ok, bool unless_hung) {
     if (ok) *ok = false;
     if (!w || w->dead) return 0;
+    if (msg == 0x49 && wp > 16 << 20) return 0;  // more than shared memory should have to take
     if (msg == 0x4A /*WM_COPYDATA*/ && on_desktop()) watch_tray(w, msg, lp), watch_notify(w, msg, lp);
     u32 me = self(c);
     if (w->tid == me || w->tid == 0) {
@@ -757,8 +795,8 @@ u32 g_beeps = 0;
 
 void touch_does(Window* w, u64 hit, i32 x, i32 y) {
     // A finger that moves scrolls, but not where there is something to take hold of.
-    // The last one is PocketNT's viewer of pictures, where a swipe is to the next one.
-    static const char16_t* const kHandles[] = {u"msctls_trackbar32", u"SysHeader32", u"ScrollBar", u"SysTabControl32", u"PntPictures"};
+    // The last two are PocketNT's viewer of pictures (swipe to next) and Quick Settings (brightness/volume sliders).
+    static const char16_t* const kHandles[] = {u"msctls_trackbar32", u"SysHeader32", u"ScrollBar", u"SysTabControl32", u"PntPictures", u"PntQuickStatus"};
     bool drag = hit != 1;
     const std::u16string name = w->cls ? str(w->cls->name) : u"";
     for (auto* k : kHandles) drag = drag || name == k;
@@ -791,7 +829,8 @@ bool resolve_mouse(Call& c, Queue& q, Msg& m) {
         }
         return false;
     }
-    bool down = m.message == 0x201 || m.message == 0x204 || m.message == 0x207;
+    const u64 side = m.message == 0x20B || m.message == 0x20C ? m.wParam & 0xFFFF0000 : 0;  // which of the two buttons there
+    bool down = m.message == 0x201 || m.message == 0x204 || m.message == 0x207 || m.message == 0x20B;
     u64 point = u64(u32(m.x) & 0xFFFF) | (u64(u32(m.y) & 0xFFFF) << 16);
     if (!captured && !enabled(w)) {
         // The owner of a modal dialog: a click brings the dialog up.
@@ -824,11 +863,14 @@ bool resolve_mouse(Call& c, Queue& q, Msg& m) {
             w = behind;
         }
         if (m.still) check_leave(m.x, m.y, w);
-        // The frame is drawn here, not by the program: its buttons work even where the theme's own layout
-        // of them says caption. Where the client area covers the frame, the program decides.
+        // The frame is drawn here, not by the program: its buttons are where they are seen, whichever part of the caption the window
+        // says it is. Windows' theme says narrower ones than are drawn. Where the client area covers the frame, the program decides.
         const Rect& cr = w->client();
         bool in_client = m.x >= cr.left && m.x < cr.right && m.y >= cr.top && m.y < cr.bottom;
         bool ours = false;
+        const Rect& wr = w->rect();
+        const i32 side = frame_width(w);
+        if (!in_client && (hit == 8 || hit == 9 || hit == 20) && m.x >= wr.left + side && m.x < wr.right - side) hit = 2;
         if (hit == 2 && (w->glass || !in_client))
             for (u32 b : {20u, 9u, 8u}) {
                 Rect r = button_rect(w, b);
@@ -870,16 +912,16 @@ bool resolve_mouse(Call& c, Queue& q, Msg& m) {
         m.lParam = u64(u32(client_x(w, m.x)) & 0xFFFF) | (u64(u32(m.y - cl.top) & 0xFFFF) << 16);
     } else {
         m.message = msg - 0x200 + 0xA0;
-        m.wParam = hit;
+        m.wParam = side ? (hit & 0xFFFF) | side : hit;
         m.lParam = point;
     }
     if (down) {
         Input& in = input_state();
-        bool again = in.click_hwnd == m.hwnd && in.click_msg == msg && m.time - in.click_time <= 500 &&
+        bool again = in.click_hwnd == m.hwnd && in.click_msg == (msg | side) && m.time - in.click_time <= 500 &&
                      std::abs(m.x - in.click_x) <= dp(8) && std::abs(m.y - in.click_y) <= dp(8);  // a finger is less exact
         if (again && (hit != 1 || (w->cls->style & 8 /*CS_DBLCLKS*/))) m.message += 2;
         in.click_hwnd = again ? 0 : m.hwnd;
-        in.click_msg = msg;
+        in.click_msg = msg | static_cast<u32>(side);
         in.click_time = m.time;
         in.click_x = m.x;
         in.click_y = m.y;
@@ -960,6 +1002,9 @@ bool take_input(Call& c, Queue& q, u64 hwnd, u32 lo, u32 hi, bool remove, Msg& m
                 if (vk == 0x10) vk = ((m.lParam >> 16) & 0xFF) == 0x36 ? 0xA1 : 0xA0;
                 if ((vk == 0x11 || vk == 0x12) && (m.lParam & (1 << 24))) vk = vk == 0x11 ? 0xA3 : 0xA5;
                 set_key(q.keys, vk, !(m.message & 1));
+                // The help key alone: WM_KEYF1, which comes before the key is let go.
+                if (to_client && m.message == 0x100 && vk == 0x70 && !(key_modifiers(q.keys) & 7))
+                    if (Window* w = window(m.hwnd)) post_message(w, 0x4D, 0, 0);
             }
             // A tap is let go before anyone looks: with the press the button is down all the same, or DirectUI drops the click.
             if (mouse) {
@@ -973,7 +1018,10 @@ bool take_input(Call& c, Queue& q, u64 hwnd, u32 lo, u32 hi, bool remove, Msg& m
         // Promote only on delivery to the application. Internal tracking loops
         // (move/size, caption buttons, menus) need WM_LBUTTONUP to drop capture.
         if (delivered.message != whole.message) {
-            pointer_message = m;
+            m.pointer_delivery = true;
+            if (remove) {
+                pointer_message = m;
+            }
             bool down = m.message == 0x201 || m.message == 0x203;
             unsigned flags = 0x2002 | ((m.wParam & 1) || down ? 0x14 : 0);
             m.message = delivered.message;
@@ -1006,7 +1054,20 @@ bool next_message(Call& c, Queue& q, u64 hwnd, u32 lo, u32 hi, bool remove, Msg&
     for (auto it = q.posted.begin(); it != q.posted.end(); ++it) {
         if (!filter_ok(*it, hwnd, lo, hi)) continue;
         m = *it;
-        if (remove) q.posted.erase(it);
+        if (remove) {
+            q.posted.erase(it);
+            // A window's posted CoreMessaging notification is delivered before
+            // Get/PeekMessage returns it, with bit 31 set in the returned wParam.
+            // The receiver can recognize that marker upon DispatchMessage. A
+            // non-removing peek or a thread message does not dispatch it.
+            // Unlink first: the callback can pump again or destroy its window.
+            if (m.message == 0x60) {
+                if (Window* w = window(m.hwnd); w && w->tid == q.tid && !w->dead) {
+                    call_proc(c, w, m.message, m.wParam, m.lParam);
+                    m.wParam |= 0x80000000ull;
+                }
+            }
+        }
         return true;
     }
     if (q.quit) {
@@ -1029,9 +1090,8 @@ bool next_message(Call& c, Queue& q, u64 hwnd, u32 lo, u32 hi, bool remove, Msg&
         }
     }
     u64 t = now_ms();
-    if ((q.track_flags & 1) && q.hover_due && t >= q.hover_due) {
+    if ((q.track_flags & 1) && t >= q.hover_due) {
         q.track_flags &= ~1u;
-        q.hover_due = 0;
         if (Window* w = window(q.track_hwnd)) {
             i32 x, y;
             cursor_pos(x, y);
@@ -1060,7 +1120,7 @@ bool next_message(Call& c, Queue& q, u64 hwnd, u32 lo, u32 hi, bool remove, Msg&
 
 // How long until the next timer runs out, of those that did not before `after`.
 static u64 timer_wait(Queue& q, u64 max_ms, u64 after = 0) {
-    u64 t = now_ms(), due = q.hover_due ? q.hover_due : ~0ull;
+    u64 t = now_ms(), due = (q.track_flags & 1) ? q.hover_due : ~0ull;
     for (auto& tm : q.timers)
         if (tm.due > after) due = std::min(due, tm.due);
     if (due == ~0ull) return max_ms;
@@ -1133,6 +1193,7 @@ static u64 get_message(Call& c, u64 msg, u64 hwnd, u32 lo, u32 hi) {
         wait_for_message(q, 500, lo || hi || hwnd ? before : 0);
     }
     q.last = m;
+    if (!m.pointer_delivery) forget_pointer_sample();
     PN_TRACE("    message %x (%llx, %llx) for %llx", m.message, (unsigned long long)m.wParam, (unsigned long long)m.lParam,
              (unsigned long long)m.hwnd);
     write_msg(msg, m);
@@ -1148,7 +1209,10 @@ static u64 peek_message(Call& c, u64 msg, u64 hwnd, u32 lo, u32 hi, u32 flags) {
         sync_cti(c, q);
         return 0;
     }
-    if (flags & 1) q.last = m;
+    if (flags & 1) {
+        q.last = m;
+        if (!m.pointer_delivery) forget_pointer_sample();
+    }
     PN_TRACE("    message %x (%llx, %llx) for %llx", m.message, (unsigned long long)m.wParam, (unsigned long long)m.lParam,
              (unsigned long long)m.hwnd);
     write_msg(msg, m);
@@ -1259,7 +1323,9 @@ NTSYS(NtUserMsgWaitForMultipleObjectsEx) {
     const bool wait_all = (flags & 1) != 0, alertable = (flags & 2) != 0;
     u64 end = ms == 0xFFFFFFFF ? ~0ull : now_ms() + ms;
     std::optional<ObjectWakeup> listen;
-    if (n || alertable) listen.emplace(&q.ev.seq, n ? &objs : nullptr, alertable ? c.th : nullptr);
+    std::optional<MessageWait> one;
+    if (n && !wait_all) one.emplace(c, objs, &q.ev.seq);
+    if ((n && wait_all) || alertable) listen.emplace(&q.ev.seq, n && wait_all ? &objs : nullptr, alertable ? c.th : nullptr);
     static const std::vector<std::shared_ptr<Object>> kNone;
     // A message that another thread sends ends the wait, too, though it is answered here. The shell's thread that is told which
     // folders the desktop and Explorer show starts to watch them only then.
@@ -1270,7 +1336,7 @@ NTSYS(NtUserMsgWaitForMultipleObjectsEx) {
         u32 have = ((flags & 4 /*MWMO_INPUTAVAILABLE*/) ? queue_bits(q) : fresh_bits(q)) | sent;
         bool input = (have & mask) != 0;
         if (n && !(wait_all && !input)) {
-            NTSTATUS r = poll_objects(c, objs, wait_all, alertable);
+            NTSTATUS r = one ? one->poll(c, alertable) : poll_objects(c, objs, wait_all, alertable);
             if (r != st::TIMEOUT) return r;
         } else if (alertable) {
             NTSTATUS r = poll_objects(c, kNone, false, true);
@@ -1278,9 +1344,9 @@ NTSYS(NtUserMsgWaitForMultipleObjectsEx) {
         }
         // What is there stays new until somebody asks for messages: Lazarus' programs wait, and then ask by a second wait
         // whether there is something to fetch.
-        if (input && !(wait_all && n)) return n;
+        if (input && !(wait_all && n)) return one ? one->end(n) : n;
         u64 t = now_ms();
-        if (t >= end) return 258;
+        if (t >= end) return one ? one->end(258) : 258;
         u64 wait = std::min<u64>(end - t, 1000);
         if (mask & QS_TIMER) wait = timer_wait(q, wait, (flags & 4) ? 0 : q.timers_seen);
         u32 depth = user_unlock_all();
@@ -1466,7 +1532,8 @@ NTSYS(NtUserSetCapture) {
     Window* w = c.arg(0) ? window(c.arg(0)) : nullptr;
     if (c.arg(0) && (!w || w->tid != q.tid)) return 0;
     const u64 old = q.capture;
-    change_capture(c, q, w ? w->hwnd : 0);
+    if (w && old == w->hwnd) send_message(c, w, 0x215 /*WM_CAPTURECHANGED*/, 0, old);  // also who has it already hears of it
+    else change_capture(c, q, w ? w->hwnd : 0);
     return old;
 }
 NTSYS(NtUserReleaseCapture) {
@@ -1504,6 +1571,9 @@ void set_focus(Call& c, Window* w) {
 }
 
 void deactivate(Call& c, Queue& q, u64 by) {
+    // A thread that was busy may have come back to the front before it hears of this. Its window has been told of that already, and would
+    // take this for the newer state.
+    if (foreground_thread() == q.tid) return;
     u64 old = q.active;
     if (Window* o = window(old)) {
         send_message(c, o, 0x86 /*WM_NCACTIVATE*/, 0, by);
@@ -1667,7 +1737,7 @@ NTSYS(NtUserTrackMouseEvent) {
     q.track_flags = fl & 0x13;
     q.hover_time = *gp<u32>(p + 0x10);
     if (!q.hover_time || q.hover_time == 0xFFFFFFFF) q.hover_time = 400;
-    q.hover_due = (fl & 1) ? now_ms() + q.hover_time : 0;
+    q.hover_due = now_ms() + q.hover_time;
     return 1;
 }
 

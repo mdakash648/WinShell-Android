@@ -34,6 +34,7 @@ static void usage() {
                  "usage: pocketnt [options] PROGRAM [ARGS...]\n"
                  "  --root DIR     Windows root directory (contains Windows\\System32); drive C:\n"
                  "  --drive D=DIR[=LABEL]  another drive\n"
+                 "  --card F=DIR   a drive for cards that come and go: DIR/at is a link to the card's folder, DIR/label its name\n"
                  "  --iso FILE     put this disc image into drive E:, where it stays\n"
                  "  --usb-drive E=SOCKET   mount a physical USB optical drive via Android bridge\n"
                  "  --cwd PATH     current directory (default C:\\Users\\user)\n"
@@ -79,7 +80,7 @@ int main(int argc, char** argv) {
             child = true;
             continue;
         }
-        if ((a == "--root" || a == "--drive" || a == "--usb-drive" || a == "--acp" || a == "--log") && i + 1 < argc) {
+        if ((a == "--root" || a == "--drive" || a == "--card" || a == "--usb-drive" || a == "--acp" || a == "--log") && i + 1 < argc) {
             kernel_args.push_back(a);
             kernel_args.push_back(argv[i + 1]);
         } else if (a == "--console" || a == "--no-console" || a == "-v" || a == "-vv" || a == "-vvv") {
@@ -89,6 +90,9 @@ int main(int argc, char** argv) {
         else if (a == "--drive" && i + 1 < argc) {
             if (!add_drive(argv[++i])) usage();
         } else if (a == "--iso" && i + 1 < argc) iso = argv[++i];
+        else if (a == "--card" && i + 1 < argc) {
+            if (!add_card(argv[++i])) usage();
+        }
         else if (a == "--usb-drive" && i + 1 < argc) {
             const std::string spec = argv[++i];
             if (spec.size() >= 3 && spec[1] == '=') usb_drive_socket = spec.substr(2);
@@ -161,10 +165,15 @@ int main(int argc, char** argv) {
         setenv("POCKETNT_SCREEN", (root + "/../screen.bmp").c_str(), 1);
     // Where the GPU's process keeps the pipelines it has made: an app's own directory is /, where nothing can be written.
     if (!child) setenv("POCKETNT_GPU_CACHE", (root + ".pipelines").c_str(), 0);
-    fs_init(root);  // first: what serves a desktop reads the keyboard's layout from Windows' files, too
+    // First: what serves a desktop reads the keyboard's layout from Windows' files, and text that ANSI programs copy in its code page.
+    fs_init(root);
+    const Language& language = installed_language();
+    g_config.lcid = language.lcid;
+    g_config.acp = acp ? acp : language.acp;
+    g_config.oemcp = acp ? acp : language.oemcp;
     // The desktop this program shares with others. Serving a socket, this does not return.
     win32k::session_init(g_config.screen_w, g_config.screen_h, session_socket, kernel_args);
-    if (on_linux()) linux_allow_peers();  // not earlier: the first program goes on in a process of its own
+    linux_allow_peers();  // on phones, too: some kernels have Yama. Not earlier: the first program goes on in a process of its own
     // Before any thread exists and before the seccomp filter: the zygote that starts children.
     spawn_init(kernel_args);
     disc_init(root);
@@ -189,10 +198,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    const Language& language = installed_language();
-    g_config.lcid = language.lcid;
-    g_config.acp = acp ? acp : language.acp;
-    g_config.oemcp = acp ? acp : language.oemcp;
     g_config.cpus = win32k::session_processors(host_cpu_count());
 
     if (!child) {
@@ -228,5 +233,6 @@ int main(int argc, char** argv) {
     AddressSpace::get().init();
     win32k::session_register();
     trap_init();  // before any Windows code is mapped
+    cards_may_go();
     boot(spec);
 }

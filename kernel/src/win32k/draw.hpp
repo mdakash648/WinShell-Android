@@ -74,6 +74,7 @@ Rects polygon_rects(const Point* p, const u32* counts, u32 n, bool winding);
 std::vector<Point> ellipse_points(const Rect& r, i32 round_w, i32 round_h);
 
 u64 new_region(Rects r);
+u64 shape_handle(u64 hwnd);  // stands for the region of that window, as it is when somebody asks
 
 // Works out the matrix gdi32 maps points with, from the DC's origins and world transform.
 void update_matrix(Dc& d);
@@ -87,7 +88,7 @@ void touched(Dc& d, const Rect& r);
 // Fills r (device coordinates) with a solid pixel value, ternary raster op applied.
 void fill(Dc& d, const Rect& r, u32 pixel, u32 rop = 0xF00021 /*PATCOPY*/);
 void fill_brush(Dc& d, const Rect& r, u64 hbrush, u32 rop = 0xF00021);
-void draw_line(Dc& d, i32 x0, i32 y0, i32 x1, i32 y1, u32 pixel);
+void draw_line(Dc& d, i32 x0, i32 y0, i32 x1, i32 y1, u32 pixel, u32 rop = 0xF00021);
 // Copies or combines a source rectangle (null: none), stretching. op: a pixel function of
 // (source, destination) in place of the raster operation.
 using PixelOp = std::function<u32(u32, u32)>;
@@ -95,7 +96,7 @@ using RowOp = void (*)(u32* dst, const u32* src, i32 n, u64 ctx);
 void blit(Dc& dst, i32 x, i32 y, i32 cx, i32 cy, Dc* src, i32 xs, i32 ys, i32 cxs, i32 cys, u32 rop,
           const PixelOp* op = nullptr, RowOp row_op = nullptr, u64 row_ctx = 0);
 // Puts `from` of a program's finished frame at `to`, stretched as needed. rgba: red comes first.
-void put_frame(Dc& dst, const Rect& to, Bitmap& frame, const Rect& from, bool rgba);
+void put_frame(Dc& dst, const Rect& to, Bitmap& frame, const Rect& from, bool rgba, bool solid = false);
 // The pixels of a DIB: BITMAPINFO (or BITMAPCOREINFO) and bits, all of them or some rows.
 std::shared_ptr<Bitmap> dib_decode(u64 info, u64 bits, u32 usage, i32 rows = -1);
 // An empty DIB section with the format and the colours of another one; null if there is no memory.

@@ -226,10 +226,23 @@ static void make_changes(u8* image, u64 size, const std::vector<ImageInfo::Chang
     }
 }
 
+// A file that begins as a program and is none for Windows NT. Windows tells those for 16-bit Windows from all others, which it takes
+// for programs for MS-DOS: CreateProcess has another answer for each, and on x64 looks for a newer program in place of the first kind.
+static NTSTATUS old_program(int fd, const u8* hdr, ssize_t n) {
+    u8 ne[0x40];
+    const u32 lfanew = n >= 0x40 ? rd<u32>(hdr + 0x3C) : 0;
+    const ssize_t got = lfanew ? pread(fd, ne, sizeof ne, lfanew) : 0;
+    if (got >= 4 && rd<u32>(ne) == 0x4550) return st::INVALID_IMAGE_FORMAT;  // for Windows NT, and cut short
+    const bool windows = got == sizeof ne && ne[0] == 'N' && ne[1] == 'E' && ne[0x36] == 2;  // ne_exetyp: Windows
+    return windows ? st::INVALID_IMAGE_WIN_16 : st::INVALID_IMAGE_PROTECT;
+}
+
 static NTSTATUS parse_headers(int fd, const u8* hdr, ssize_t n, ImageInfo& out, u32& config_rva) {
-    if (n < 0x40 || hdr[0] != 'M' || hdr[1] != 'Z') return 0xC000012F;  // STATUS_INVALID_IMAGE_NOT_MZ: a script, say
+    if (n <= 0) return st::INVALID_FILE_FOR_SECTION;  // an empty file
+    if (n < 2 || hdr[0] != 'M' || hdr[1] != 'Z') return st::INVALID_IMAGE_NOT_MZ;  // a script, say
+    if (n < 0x40) return st::INVALID_IMAGE_PROTECT;
     u32 lfanew = rd<u32>(hdr + 0x3C);
-    if (lfanew + 0x18 + 0x70 > static_cast<u32>(n) || rd<u32>(hdr + lfanew) != 0x4550) return st::INVALID_IMAGE_FORMAT;
+    if (lfanew + 0x18 + 0x70 > static_cast<u32>(n) || rd<u32>(hdr + lfanew) != 0x4550) return old_program(fd, hdr, n);
     const u8* fh = hdr + lfanew + 4;
     const u8* oh = fh + 20;
     out.machine = rd<u16>(fh + 0);
@@ -280,6 +293,7 @@ static NTSTATUS parse_headers(int fd, const u8* hdr, ssize_t n, ImageInfo& out, 
         out.sections.push_back(s);
     }
     out.wide = wide;
+    if (u32 flags = 0; dir(14) && read_rva(fd, out, dir(14) + 16, &flags, 4)) out.il_alone = flags & 1;  // COMIMAGE_FLAGS_ILONLY
     if (!wide) {
         // Only .NET code that is not for 32-bit processes alone: COMIMAGE_FLAGS_ILONLY 1, 32BITREQUIRED 2,
         // which together with 32BITPREFERRED 0x20000 holds for programs, not for libraries.
@@ -463,7 +477,8 @@ static bool lay_out(const Section& sec, u8* image, std::vector<u32>& pieces) {
     const ImageInfo& img = sec.img;
     if (!full_pread(sec.fd, image, std::min<u32>(img.size_of_headers, img.file_size), 0)) return false;
     for (auto& sc : img.sections) {
-        u32 raw = std::min<u32>(sc.raw_size, sc.vsize ? static_cast<u32>(align_up(sc.vsize, 0x200)) : sc.raw_size);
+        // What the file has behind the section's size, up to the end of its page, is in memory, too: translations of games keep texts there.
+        u32 raw = std::min<u32>(sc.raw_size, sc.vsize ? static_cast<u32>(align_up(sc.vsize, kPage)) : sc.raw_size);
         raw = std::min<u32>(raw, img.size_of_image - std::min(sc.va, img.size_of_image));
         if (raw && sc.raw_off && !full_pread(sec.fd, image + sc.va, raw, sc.raw_off)) return false;
     }
@@ -577,11 +592,19 @@ u64 new_base(u64 size) {
     return next;
 }
 
+// The size that the copy is known by. Copies made before 0.6.5 lack what is behind a section's size in its last page (lay_out): where there
+// is such a thing, the size is another one, and the copy is made anew.
+u32 size_in_origin(const ImageInfo& img) {
+    for (auto& s : img.sections)
+        if (s.vsize && s.raw_size > align_up(s.vsize, 0x200) && align_up(s.vsize, 0x200) % kPage) return img.size_of_image ^ 1;
+    return img.size_of_image;
+}
+
 int make_shared_image(const Section& sec, const std::string& name, Origin& o) {
     const ImageInfo& img = sec.img;
     const u64 size = align_up(img.size_of_image, kPage);
     const bool moves = img.reloc_rva && img.reloc_size;
-    o.image_size = img.size_of_image;
+    o.image_size = size_in_origin(img);
     void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return -1;
     auto* image = static_cast<u8*>(p);
@@ -637,7 +660,7 @@ int shared_image(const Section& sec, Origin& o) {
         struct stat sb;
         if (fstat(fd, &sb) == 0 && sb.st_size >= static_cast<off_t>(align_up(sec.img.size_of_image, kPage) + kPage) &&
             pread(fd, &there, sizeof there, sb.st_size - static_cast<off_t>(kPage)) == sizeof there &&
-            there.path_len <= kPage - sizeof there && same_origin(o, there) && there.image_size == sec.img.size_of_image) {
+            there.path_len <= kPage - sizeof there && same_origin(o, there) && there.image_size == size_in_origin(sec.img)) {
             std::string from(there.path_len, '\0');
             if (pread(fd, from.data(), from.size(), sb.st_size - static_cast<off_t>(kPage) + sizeof there) ==
                     static_cast<ssize_t>(from.size()) && from == sec.host_path) {
@@ -664,7 +687,9 @@ NTSTATUS map_shared_image(const std::shared_ptr<Section>& sec, int fd, u64 made_
                      : as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READONLY, fd, 0, false, sec, 0, 0, behind);
     if (!nt_success(s)) {
         if (base) return s;
-        if (!img.reloc_rva && !(img.dll_characteristics & 0x40)) return st::CONFLICTING_ADDRESSES;
+        // What cannot be relocated can be nowhere else, but for .NET code alone, which has nothing to relocate: the runtime of
+        // .NET 2.0 for x64 maps its mscorlib.dll, which is such a file, a second time while the first is there.
+        if (!img.reloc_rva && !(img.dll_characteristics & 0x40) && !img.il_alone) return st::CONFLICTING_ADDRESSES;
         at = 0;
         s = as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READONLY, fd, 0, false, sec, below, 0, behind);
         if (!nt_success(s)) return s;
@@ -796,7 +821,7 @@ static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u
                      : as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READWRITE, -1, 0, false, sec, 0, 0, behind);
     if (!nt_success(s)) {
         if (base) return s;  // caller asked for a fixed address
-        if (!img.reloc_rva && !(img.dll_characteristics & 0x40)) return st::CONFLICTING_ADDRESSES;
+        if (!img.reloc_rva && !(img.dll_characteristics & 0x40) && !img.il_alone) return st::CONFLICTING_ADDRESSES;
         at = 0;
         s = as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READWRITE, -1, 0, false, sec, img.x86() ? 0x7FFFFFFF : img.wide ? below : 0xFFFFFFFF, 0, behind);
         if (!nt_success(s)) return s;

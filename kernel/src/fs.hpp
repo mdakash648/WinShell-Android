@@ -28,9 +28,11 @@ struct Volume {
     bool removable;  // no recycle bin on it
     bool listed;     // among the drives; the others can be used all the same
     bool optical = false;  // the drive for disc images (nt/disc.cpp), which is there while it has one
+    std::string card;      // see add_card
 
     std::u16string drive() const { return {letter, u':'}; }
     std::u16string device() const;
+    std::u16string label_now() const;  // that of a card is its card's
     std::u16string name() const;  // Volume{...}
 };
 std::vector<Volume> volumes();
@@ -38,6 +40,11 @@ std::vector<Volume> volumes();
 bool add_drive(const std::string& spec, bool optical = false);
 // Replaces the session's live removable drives (E:..X:) in shared memory for all running and future processes.
 void set_dynamic_volumes(const std::vector<Volume>& vols);
+// LETTER=DIRECTORY: a drive for cards that come and go while Windows runs. In DIRECTORY the app keeps "at", a link to the folder of the
+// card that has the letter now, and "label". The drive is there while that folder is. As a card is about to go, the app renames the link to "gone":
+// nobody opens anything there from then on, and card.cpp knows what to let go of.
+bool add_card(const std::string& spec);
+void cards_may_go();  // has this process let go of a card as it is taken out (card.cpp)
 std::optional<Volume> volume_of(const std::string& host);
 // \Device\HarddiskVolume3\... of C:\... or \??\C:\..., anything else as it is.
 std::u16string device_path(const std::u16string& path);

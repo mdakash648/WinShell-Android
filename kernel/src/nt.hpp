@@ -60,6 +60,7 @@ constexpr NTSTATUS UNABLE_TO_FREE_VM = 0xC000001A;
 constexpr NTSTATUS INVALID_SYSTEM_SERVICE = 0xC000001C;
 constexpr NTSTATUS ILLEGAL_INSTRUCTION = 0xC000001D;
 constexpr NTSTATUS INVALID_VIEW_SIZE = 0xC000001F;
+constexpr NTSTATUS INVALID_FILE_FOR_SECTION = 0xC0000020;
 constexpr NTSTATUS SECTION_NOT_EXTENDED = 0xC0000087;
 constexpr NTSTATUS SECTION_TOO_BIG = 0xC0000040;
 constexpr NTSTATUS ALREADY_COMMITTED = 0xC0000021;
@@ -100,6 +101,9 @@ constexpr NTSTATUS DIRECTORY_NOT_EMPTY = 0xC0000101;
 constexpr NTSTATUS NOT_A_DIRECTORY = 0xC0000103;
 constexpr NTSTATUS PROCESS_IS_TERMINATING = 0xC000010A;
 constexpr NTSTATUS CANNOT_DELETE = 0xC0000121;
+constexpr NTSTATUS INVALID_IMAGE_NOT_MZ = 0xC000012F;
+constexpr NTSTATUS INVALID_IMAGE_PROTECT = 0xC0000130;
+constexpr NTSTATUS INVALID_IMAGE_WIN_16 = 0xC0000131;
 constexpr NTSTATUS DLL_NOT_FOUND = 0xC0000135;
 constexpr NTSTATUS ENTRYPOINT_NOT_FOUND = 0xC0000139;
 constexpr NTSTATUS INVALID_ADDRESS = 0xC0000141;
@@ -217,6 +221,15 @@ static_assert(offsetof(Context, V) == 0x110);
 static_assert(offsetof(Context, Fpcr) == 0x310);
 static_assert(sizeof(Context) == 0x390);
 #endif
+// Who asks for it with a CONTEXT learns where the thread is: in its program, in a system call, or not started. .NET 10 never gets a
+// thread that computes to stop for a collection where this is not answered.
+constexpr u32 CONTEXT_EXCEPTION_ACTIVE = 0x08000000, CONTEXT_SERVICE_ACTIVE = 0x10000000, CONTEXT_EXCEPTION_REQUEST = 0x40000000,
+              CONTEXT_EXCEPTION_REPORTING = 0x80000000;
+constexpr u32 context_flags(u32 asked, u32 where) {
+    constexpr u32 kPlaces = CONTEXT_EXCEPTION_ACTIVE | CONTEXT_SERVICE_ACTIVE;
+    asked &= ~(kPlaces | CONTEXT_EXCEPTION_REPORTING);
+    return asked & CONTEXT_EXCEPTION_REQUEST ? asked | CONTEXT_EXCEPTION_REPORTING | (where & kPlaces) : asked;
+}
 
 constexpr u32 EXCEPTION_MAXIMUM_PARAMETERS = 15;
 struct ExceptionRecord {

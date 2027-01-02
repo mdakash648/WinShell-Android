@@ -42,6 +42,8 @@
 #include "pad.hpp"
 #include "pcw.hpp"
 #include "mmcss.hpp"
+#include "camera.hpp"
+#include "capture.hpp"
 #include "sound.hpp"
 #include "token.hpp"
 #include "../unaligned.hpp"
@@ -60,6 +62,7 @@ File::~File() {
     if (sock) afd_closed(*this);
     if (directory && state && !whole) notify_cancel(*this, 0, nullptr, true);
     if (changed && !delete_on_close) journal(host_path, kDataChanged);
+    if (append_fd >= 0 && append_fd != fd) ::close(append_fd);
     if (fd >= 0 && owns_fd) ::close(fd);
     if (delete_on_close && !host_path.empty()) {
         journal(host_path, kDeleted);
@@ -110,7 +113,8 @@ static std::string base_name(const std::string& p) {
     return s == std::string::npos ? p : p.substr(s + 1);
 }
 
-// Attributes that programs set are kept beside the file, in an extended attribute of the host's.
+// Attributes that programs set are kept beside the file, in an extended attribute of the host's. Where it has none, as in the folders of
+// a Mac, only "read-only" is kept, as the file's mode, and the others are not. That is no error, or nothing could be copied there.
 constexpr char kAttributes[] = "user.nt.attributes";
 constexpr u32 kKeptAttributes = 0x1 | 0x2 | 0x4 | 0x20 | 0x100 | 0x2000;  // read-only, hidden, system, archive, temporary, not indexed
 
@@ -141,7 +145,14 @@ static bool set_attributes(const std::string& path, u32 a) {
     a &= kKeptAttributes;
     // Only FSCTL_SET_SPARSE changes this one.
     if (u32 was = 0; getxattr(path.c_str(), kAttributes, &was, sizeof was) == sizeof was) a |= was & FILE_ATTRIBUTE_SPARSE_FILE;
-    return setxattr(path.c_str(), kAttributes, &a, sizeof a, 0) == 0;
+    struct stat sb;
+    const bool file = ::stat(path.c_str(), &sb) == 0 && S_ISREG(sb.st_mode), locked = file && !(sb.st_mode & S_IWUSR);
+    if (locked) ::chmod(path.c_str(), (sb.st_mode & 07777) | S_IWUSR);  // else it takes no extended attribute either
+    const bool kept = setxattr(path.c_str(), kAttributes, &a, sizeof a, 0) == 0;
+    const int error = kept || errno == EOPNOTSUPP ? 0 : errno;
+    if (error ? locked : file && a & FILE_ATTRIBUTE_READONLY && (locked || !kept)) ::chmod(path.c_str(), sb.st_mode & 07555);
+    errno = error;
+    return !error;
 }
 
 struct BasicInfo {
@@ -170,7 +181,8 @@ NTSTATUS errno_status(int e) {
         case ENOTDIR: return st::OBJECT_PATH_NOT_FOUND;
         case EEXIST: return st::OBJECT_NAME_COLLISION;
         case EACCES:
-        case EPERM: return st::ACCESS_DENIED;
+        case EPERM:
+        case EBADF: return st::ACCESS_DENIED;  // the last: read through a handle that only writes, or the other way round
         case EISDIR: return st::FILE_IS_A_DIRECTORY;
         case ENOTEMPTY: return st::DIRECTORY_NOT_EMPTY;
         case EXDEV: return st::NOT_SAME_DEVICE;  // to another drive: programs copy it then
@@ -190,6 +202,9 @@ constexpr u32 FILE_SUPERSEDED = 0, FILE_OPENED = 1, FILE_CREATED = 2, FILE_OVERW
 static bool wants_write(u32 access) {
     return access & (0x2 | 0x4 | 0x40000000 | 0x10000000 | 0x02000000);  // WRITE/APPEND/GENERIC_WRITE/ALL/MAX
 }
+
+// FILE_APPEND_DATA without FILE_WRITE_DATA: every write goes to the end of the file, whatever offset it is given.
+static bool appends_only(u32 access) { return (access & 6) == 4 && !(access & 0x52000000); }
 
 static NTSTATUS open_file(Call& c, u64 handle_out, u32 access, u64 attrs, u64 iosb, u32 disposition,
                           u32 options, u32 share, u64 ea = 0, u32 ea_len = 0, u32 attributes = 0) {
@@ -229,6 +244,9 @@ static NTSTATUS open_file(Call& c, u64 handle_out, u32 access, u64 attrs, u64 io
         else if (d == u"DEVICEAPI\\CMNOTIFY") attach_endpoint(*(f = make_fd_file(-1, false, Device::CmNotify)), -1);
         // ... and for lists of them (DevGetObjects).
         else if (d == u"DEVICEAPI\\DEV\\QUERY") attach_endpoint(*(f = make_fd_file(-1, false, Device::DevQuery)), -1);
+        // What drivers say of themselves through WMI: nobody has anything to say. The WMI service takes "not found" from opening it for an
+        // answer, and then reads what nobody wrote.
+        else if (d == u"WMIDATADEVICE" || d == u"WMIADMINDEVICE") f = make_fd_file(-1, false, Device::Wmi);
         else if (d == u"PCWDRV") attach_endpoint(*(f = make_fd_file(-1, false, Device::Pcw)), -1);
         // The kernel crypto driver: bcryptprimitives seeds its generator from it.
         else if (d == u"CNG") f = make_fd_file(-1, false, Device::Random);
@@ -264,6 +282,8 @@ static NTSTATUS open_file(Call& c, u64 handle_out, u32 access, u64 attrs, u64 io
         }
         else if (d == u"MOUNTPOINTMANAGER") f = make_fd_file(-1, false, Device::Mount);
         else if (d == u"PNTSOUND") sound_open(*(f = make_fd_file(-1, false, Device::Sound)));
+        else if (d == u"PNTCAMERA") camera_open(*(f = make_fd_file(-1, false, Device::Camera)));
+        else if (d == u"PNTCAPTURE") f = make_fd_file(-1, false, Device::Capture);
         else if (d.compare(0, 8, u"USB#VID_") == 0 || d.compare(0, 8, u"HID#VID_") == 0) {
             f = make_fd_file(-1, false, Device::Pad);
             if (!pad_open(rp.device, *f)) return st::OBJECT_NAME_NOT_FOUND;
@@ -321,8 +341,6 @@ static NTSTATUS open_file(Call& c, u64 handle_out, u32 access, u64 attrs, u64 io
             ::close(fd);
         }
         info = FILE_CREATED;
-        if (attributes & kKeptAttributes & ~FILE_ATTRIBUTE_ARCHIVE)
-            set_attributes(rp.host, attributes | (options & FILE_DIRECTORY_FILE ? 0 : FILE_ATTRIBUTE_ARCHIVE));
         if (u64 sd = gp<ObjectAttributes>(attrs)->SecurityDescriptor) set_file_security(rp.host, sd, 0x17);  // owner, group, DACL, label
         stat(rp.host.c_str(), &sb);
         journal(rp.host, kCreated);
@@ -335,7 +353,7 @@ static NTSTATUS open_file(Call& c, u64 handle_out, u32 access, u64 attrs, u64 io
     } else if (dir) {
         fd = ::open(rp.host.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     } else {
-        fd = wants_write(access) ? ::open(rp.host.c_str(), O_RDWR | O_CLOEXEC) : -1;
+        fd = wants_write(access) ? ::open(rp.host.c_str(), O_RDWR | O_CLOEXEC | (appends_only(access) ? O_APPEND : 0)) : -1;
         if (fd < 0) fd = ::open(rp.host.c_str(), O_RDONLY | O_CLOEXEC);
     }
     if (fd < 0) return errno_status(errno);
@@ -355,6 +373,8 @@ static NTSTATUS open_file(Call& c, u64 handle_out, u32 access, u64 attrs, u64 io
         if (attributes & kKeptAttributes) set_attributes(rp.host, attributes | FILE_ATTRIBUTE_ARCHIVE);
         info = disposition == FILE_SUPERSEDE ? FILE_SUPERSEDED : FILE_OVERWRITTEN;
     }
+    // Now that it is open: one that is read-only can still be written by who makes it.
+    if (info == FILE_CREATED && attributes & kKeptAttributes & ~FILE_ATTRIBUTE_ARCHIVE) set_attributes(rp.host, attributes | (dir ? 0 : FILE_ATTRIBUTE_ARCHIVE));
     auto f = make_fd_file(fd, true, Device::Disk);
     f->host_path = rp.host;
     f->nt_path = path;
@@ -385,19 +405,22 @@ static std::shared_ptr<File> file_of(u64 h, NTSTATUS& s) { return ref_as<File>(h
 // Everything but sockets is finished when the call returns, but an overlapped caller still expects
 // what follows: the event, the APC, or a packet at the port the file is associated with.
 void complete_io(Call& c, u64 event, u64 iosb, NTSTATUS s, u64 info) {
-    put_iosb(iosb, s, info);
+    u64 apc = c.arg(2), ctx = c.arg(3);
+    LateStatus status{iosb};
+    const u64 own = apc ? status.own() : 0;
     // On Windows, synchronous NT_ERROR returns (including STATUS_END_OF_FILE) never
     // signal the event or queue an APC / IOCP packet; callers treat them as completed
     // immediately and may free the OVERLAPPED / TP_IO right away.
-    if (s >= 0xC0000000) return;
+    if (s >= 0xC0000000) return put_iosb(iosb, s, info);
     std::shared_ptr<Event> ev;
     NTSTATUS es;
     if (event) ev = ref_as<Event>(event, ObjType::Event, es);
     auto f = ref_as<File>(c.arg(0), ObjType::File, es);
-    u64 apc = c.arg(2), ctx = c.arg(3);
+    if (f && !f->synchronous()) status.direct();
+    status.put(s, info);
     std::lock_guard lk(wait_mutex());
     if (ev) ev->set(true);
-    if (apc && c.th) c.th->apcs.push_back(Apc{apc, ctx, iosb, 0});
+    if (apc && c.th) c.th->apcs.push_back(Apc{apc, ctx, own, 0});
     else if (f && f->port && ctx && !(f->port_flags & 1)) iocp_post(f->port.get(), f->port_key, ctx, s, info);
 }
 
@@ -444,12 +467,33 @@ NTSYS(NtReadFile) {
     return st::SUCCESS;
 }
 
+// FILE_WRITE_TO_END_OF_FILE, or a file opened to append.
+static bool at_end(const File& f, int64_t off) { return off == -1 || appends_only(f.access); }
+
+// Under f.mu. The host finds the end and writes there in one step, so that writers with other handles, in this process or another, do not
+// write over each other. That takes O_APPEND, which a handle that may write anywhere cannot have on its own descriptor: others share it.
+// It is not pwritev2 with RWF_APPEND, which overlayfs takes for a write at the position, without an error, before Linux 6.7.
+static ssize_t append(File& f, const iovec* parts, int count) {
+    if (f.append_fd < 0) {
+        const int mode = fcntl(f.fd, F_GETFL);
+        if (mode < 0) return -1;
+        char path[32];
+        snprintf(path, sizeof path, "/proc/self/fd/%d", f.fd);
+        f.append_fd = mode & O_APPEND ? f.fd : ::open(path, (mode & O_ACCMODE) | O_APPEND | O_CLOEXEC);
+        if (f.append_fd < 0) return -1;
+    }
+    const ssize_t n = writev(f.append_fd, parts, count);
+    if (n > 0 && f.append_fd != f.fd) f.set_pos(static_cast<u64>(lseek(f.append_fd, 0, SEEK_CUR)));
+    return n;
+}
+
 NTSYS(NtWriteFile) {
     NTSTATUS s;
     auto f = file_of(c.arg(0), s);
     if (!f) return s;
-    u64 buf = c.arg(5);
+    static char nothing;
     u32 len = c.arg32(6);
+    u64 buf = len ? c.arg(5) : reinterpret_cast<u64>(&nothing);  // Windows does not look at the address of no bytes, Linux does
     u64 off_ptr = c.arg(7);
     ssize_t n;
     if (f->dev == Device::Afd) return afd_read_write(c, f, true);
@@ -471,17 +515,15 @@ NTSYS(NtWriteFile) {
     } else {
         std::lock_guard lk(f->mu);
         int64_t off = off_ptr ? *gp<int64_t>(off_ptr) : -2;
-        u64 at;
-        // FILE_WRITE_TO_END_OF_FILE, or a file opened to append (FILE_APPEND_DATA without FILE_WRITE_DATA).
-        if (off == -1 || ((f->access & 6) == 4 && !(f->access & 0x52000000))) {
-            struct stat sb;
-            if (fstat(f->fd, &sb) != 0) return errno_status(errno);
-            at = sb.st_size;
+        if (at_end(*f, off)) {
+            const iovec all = {gp<void>(buf), len};
+            n = append(*f, &all, 1);
         } else {
-            at = (off == -2 || !off_ptr) ? f->pos() : static_cast<u64>(off);
+            const u64 at = (off == -2 || !off_ptr) ? f->pos() : static_cast<u64>(off);
+            n = pwrite(f->fd, gp<void>(buf), len, at);
+            if (n > 0) f->set_pos(at + n);
         }
-        n = pwrite(f->fd, gp<void>(buf), len, at);
-        if (n > 0) f->set_pos(at + n), f->changed = true;
+        if (n > 0) f->changed = true;
     }
     if (n < 0) return errno_status(errno);
     complete_io(c, c.arg(1), c.arg(4), st::SUCCESS, n);
@@ -504,17 +546,23 @@ static NTSTATUS scattered(Call& c, bool write) {
         left -= n;
     }
     int64_t at = *gp<int64_t>(c.arg(7));
+    const bool appends = write && at_end(*f, at);
+    std::unique_lock lk(f->mu, std::defer_lock);
+    if (appends) lk.lock();
     u64 done = 0;
     for (size_t i = 0; i < parts.size(); i += 512) {
         int count = static_cast<int>(std::min<size_t>(512, parts.size() - i));
         if (!write && !disc_fill(f->host_path)) return st::UNSUCCESSFUL;
-        ssize_t n = write ? pwritev(f->fd, &parts[i], count, at) : preadv(f->fd, &parts[i], count, at);
+        ssize_t n = appends ? append(*f, &parts[i], count)
+                    : write ? pwritev(f->fd, &parts[i], count, at)
+                            : preadv(f->fd, &parts[i], count, at);
         if (n < 0) return errno_status(errno);
         done += static_cast<u64>(n);
         at += n;
         if (write) f->changed = true;
         if (n < count * 4096) break;
     }
+    if (appends) lk.unlock();
     if (!write && !done && c.arg32(6)) return st::END_OF_FILE;
     complete_io(c, c.arg(1), c.arg(4), st::SUCCESS, done);
     return st::SUCCESS;
@@ -856,7 +904,8 @@ NTSYS(NtSetInformationFile) {
             if ((fl & 0x11) == 1 && !f->directory && !f->link && !f->host_path.empty() && stat(f->host_path.c_str(), &sb) == 0 &&
                 (attributes_of(sb, f->host_path) & FILE_ATTRIBUTE_READONLY))
                 return st::CANNOT_DELETE;
-            if ((fl & 1) && !f->directory && f->fd >= 0 && file_has_section(f->fd)) return st::CANNOT_DELETE;
+            // With POSIX' meaning (2), as DeleteFile asks for it, only a file that runs is kept; one that is mapped goes, and the maps stay.
+            if ((fl & 1) && !f->directory && f->fd >= 0 && (fl & 2 ? file_has_image(f->fd) : file_has_section(f->fd))) return st::CANNOT_DELETE;
             if ((fl & 1) && f->directory && !f->link && !std::filesystem::is_empty(f->host_path, ec) && !ec) return st::DIRECTORY_NOT_EMPTY;
             f->delete_on_close = (fl & 1) != 0;
             break;
@@ -935,7 +984,7 @@ NTSYS(NtSetInformationFile) {
             const bool itself = !link && (rp.exists || rp.link) && is_asked(f->host_path) && same_entry(rp.host, f->host_path);
             std::string named = is_asked(rp.host) ? rp.host.substr(0, rp.host.rfind('/') + 1) + narrow(asked) : rp.host;
             if ((rp.exists || rp.link) && !replace && !itself) return st::OBJECT_NAME_COLLISION;
-            if (rp.exists && !rp.link && !itself && rp.host != f->host_path && !file_can_be_replaced(rp.host)) return st::ACCESS_DENIED;
+            if (rp.exists && !rp.link && !itself && rp.host != f->host_path && !file_can_be_replaced(rp.host, ex && flags & 2)) return st::ACCESS_DENIED;
             if (link) {
                 s = rp.exists && rp.host == f->host_path ? st::SUCCESS : another_name(f->host_path, rp.host);
                 if (!nt_success(s)) return s;
@@ -1029,7 +1078,7 @@ NTSYS(NtQueryVolumeInformationFile) {
         case 1: {  // FileFsVolumeInformation
             const auto v = volume_of(f->host_path);
             const auto disc = v && v->optical ? disc_info() : std::nullopt;
-            std::u16string label = disc ? disc->label : v ? v->label : u"";
+            std::u16string label = disc ? disc->label : v ? v->label_now() : u"";
             n = 0x12 + static_cast<u32>(label.size() * 2);
             if (len < 0x12) return st::INFO_LENGTH_MISMATCH;
             std::memset(gp<void>(buf), 0, std::min(len, n));
@@ -1265,7 +1314,7 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32 
         if (single) break;
     }
     if (!count) {
-        NTSTATUS e = first ? st::NO_SUCH_FILE : st::NO_MORE_FILES;
+        NTSTATUS e = first && !f->pipe_dir ? st::NO_SUCH_FILE : st::NO_MORE_FILES;  // the pipes' never says the first
         put_iosb(iosb, e, 0);
         return e;
     }
@@ -1382,6 +1431,18 @@ NTSYS(NtDeviceIoControlFile) {
         complete_io(c, c.arg(1), c.arg(4), s, info);
         return s;
     }
+    if (f->dev == Device::Camera) {
+        u64 info = 0;
+        s = camera_ioctl(*f, c.arg32(5), c.arg(6), c.arg32(7), c.arg(8), c.arg32(9), info);
+        complete_io(c, c.arg(1), c.arg(4), s, info);
+        return s;
+    }
+    if (f->dev == Device::Capture) {
+        u64 info = 0;
+        s = capture_ioctl(c.arg32(5), c.arg(6), c.arg32(7), c.arg(8), c.arg32(9), info);
+        complete_io(c, c.arg(1), c.arg(4), s, info);
+        return s;
+    }
     if (f->dev == Device::Pad) {
         if (c.arg32(5) == kPadWait) return pad_wait(c, f, c.arg(8), c.arg32(9));
         u64 info = 0;
@@ -1402,6 +1463,7 @@ NTSYS(NtDeviceIoControlFile) {
         return s;
     }
     if (f->dev == Device::Filters) return st::NO_MORE_ENTRIES;
+    if (f->dev == Device::Wmi) return 0xC0000295;  // STATUS_WMI_GUID_NOT_FOUND
     if (f->dev == Device::Mount) {
         u64 info = 0;
         s = mount_ioctl(c.arg32(5), c.arg(6), c.arg32(7), c.arg(8), c.arg32(9), info);
@@ -1487,6 +1549,9 @@ NTSYS(NtDeviceIoControlFile) {
 static bool become(File& f, int flags) {  // the handle stays, for what is there now
     const int fd = ::open(f.host_path.c_str(), flags | O_CLOEXEC);
     if (fd < 0) return false;
+    std::lock_guard lk(f.mu);
+    if (f.append_fd >= 0 && f.append_fd != f.fd) ::close(f.append_fd);
+    f.append_fd = -1;  // it was for what was there before
     const bool ok = dup3(fd, f.fd, O_CLOEXEC) >= 0;
     ::close(fd);
     return ok;
@@ -1628,6 +1693,9 @@ NTSYS(NtFsControlFile) {
     }
     if (!f->host_path.empty()) {
         switch (c.arg32(5)) {
+        case 0x90028:  // FSCTL_IS_VOLUME_MOUNTED, of any file on it: ntdll asks each time for the current directory on a drive that can be taken out
+            complete_io(c, c.arg(1), c.arg(4), st::SUCCESS, 0);
+            return st::SUCCESS;
         case 0x900EB: return file_usn(c, f);  // FSCTL_READ_FILE_USN_DATA
         case 0x9003C:  // FSCTL_GET_COMPRESSION: COMPRESSION_FORMAT_NONE
             if (c.arg32(9) < 2) return st::INFO_LENGTH_MISMATCH;
@@ -1717,8 +1785,8 @@ NTSYS(NtCopyFileChunk) {
         if (disc_read(*src, piece, std::min<u64>(sizeof piece, len - done), in, n)) {
             if (n > 0) n = pwrite(dst->fd, piece, n, out);
             if (n > 0) in += n, out += n;
-        } else if ((n = copy_range(src->fd, &in, dst->fd, &out, len - done)) < 0 && (errno == EXDEV || errno == ENOSYS || errno == EINVAL || errno == EOPNOTSUPP)) {
-            // Not on one file system: copy through memory.
+        } else if ((n = copy_range(src->fd, &in, dst->fd, &out, len - done)) < 0 && (errno == EXDEV || errno == ENOSYS || errno == EINVAL || errno == EOPNOTSUPP || errno == EBADF)) {
+            // Not on one file system, or to a file opened to append, which the call refuses: copy through memory.
             ssize_t r = pread(src->fd, piece, std::min<u64>(sizeof piece, len - done), in);
             if (r > 0) r = pwrite(dst->fd, piece, r, out);
             if (r > 0) {
@@ -1751,6 +1819,11 @@ static bool decoder_image_allowed(std::u16string_view path, const std::string& h
     return !path.ends_with(u"\\SYSTEM32\\MSMPEG2VDEC.DLL");
 }
 
+// What a file has to be opened for, to be mapped with this protection: FILE_READ_DATA, FILE_WRITE_DATA, FILE_EXECUTE.
+static u32 mapping_needs(u32 prot) {
+    return (prot & 0xEE ? 0x1 : 0) | (prot & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) ? 0x2 : 0) | (prot & 0xF0 ? 0x20 : 0);
+}
+
 static NTSTATUS create_section(Call& c, u64 handle_out, u32 access, u64 attrs, u64 size_ptr, u32 prot,
                                u32 alloc_attrs, u64 file_handle) {
     std::shared_ptr<Section> sec;
@@ -1758,6 +1831,7 @@ static NTSTATUS create_section(Call& c, u64 handle_out, u32 access, u64 attrs, u
         NTSTATUS s;
         auto f = file_of(file_handle, s);
         if (!f) return s;
+        if (mapping_needs(prot) & ~file_rights(f->access)) return st::ACCESS_DENIED;
         if (!disc_fill(f->host_path)) return 0xC0000006 /* STATUS_IN_PAGE_ERROR */;
         sec = std::make_shared<Section>();
         sec->image = true;
@@ -1770,7 +1844,7 @@ static NTSTATUS create_section(Call& c, u64 handle_out, u32 access, u64 attrs, u
         // Windows without media: not there. Programs then take a decoder of their own, or say what they miss.
         if (!decoder_image_allowed(upcase(f->nt_path), f->host_path)) return st::DLL_NOT_FOUND;
         s = read_image_info(sec->fd, sec->img);
-        if (!nt_success(s)) return st::INVALID_IMAGE_FORMAT;
+        if (!nt_success(s)) return s;
         // For its resources alone it may be for any processor: SEC_IMAGE_NO_EXECUTE, or one that has no code, as many DLLs with a
         // program's texts are.
         if ((alloc_attrs & 0x11000000) != 0x11000000 && !sec->img.runs() && (sec->img.contains_code || sec->img.managed)) {
@@ -1794,6 +1868,7 @@ static NTSTATUS create_section(Call& c, u64 handle_out, u32 access, u64 attrs, u
             NTSTATUS s;
             auto f = file_of(file_handle, s);
             if (!f) return s;
+            if (mapping_needs(prot) & ~file_rights(f->access)) return st::ACCESS_DENIED;
             if (!disc_fill(f->host_path)) return 0xC0000006 /* STATUS_IN_PAGE_ERROR */;
             struct stat sb;
             if (fstat(f->fd, &sb) != 0) return errno_status(errno);

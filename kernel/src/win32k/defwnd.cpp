@@ -20,7 +20,7 @@ namespace {
 
 constexpr u32 kServerMsgs[] = {
     0x0002, 0x0006, 0x000b, 0x000c, 0x000f, 0x0010, 0x0011, 0x0013, 0x0014, 0x0018, 0x0020, 0x0021,
-    0x0024, 0x0046, 0x0050, 0x0051, 0x007f, 0x0080, 0x0081, 0x0082, 0x0083, 0x0084, 0x0085, 0x0086, 0x0088, 0x00a1, 0x00a2,
+    0x0024, 0x0046, 0x004d, 0x0050, 0x0051, 0x007f, 0x0080, 0x0081, 0x0082, 0x0083, 0x0084, 0x0085, 0x0086, 0x0088, 0x00a1, 0x00a2,
     0x00a3, 0x00a5, 0x0100, 0x0104, 0x0105, 0x0106, 0x0112, 0x001f, 0x007b, 0x0205, 0x020a, 0x020e, 0x0313,
     0x0317,
 };
@@ -44,7 +44,7 @@ Rect button_rect(Window* w, u32 hit) {
     i32 f = frame_size(w), x = w->rect().right - f, y = w->rect().top + f;
     i32 n = hit == 20 ? 0 : hit == 9 ? 1 : 2;
     if (n && !(s & (WS_MAXIMIZEBOX | WS_MINIMIZEBOX))) return Rect{};
-    const bool floating = !w->child() && !(s & (WS_MINIMIZE | WS_MAXIMIZE)) && !w->view_w && !w->layered && !w->has_shape;
+    const bool floating = !w->child() && !(s & (WS_MINIMIZE | WS_MAXIMIZE)) && !w->view_w && w->opaque_frame() && !w->has_shape;
     return in_frame(w, Rect{x - bw * (n + 1), floating ? w->rect().top + 1 : y, x - bw * n, y + dp(23)});
 }
 
@@ -73,7 +73,7 @@ u64 hit_test(Window* w, i32 x, i32 y) {
                 Rect b = button_rect(w, hit);
                 if (x >= b.left && x < b.right && y >= r.top) return hit;
             }
-            if ((s & WS_SYSMENU) && !(w->exstyle() & (WS_EX_TOOLWINDOW | WS_EX_DLGMODALFRAME)) &&
+            if ((s & WS_SYSMENU) && !w->wizard_caption() && !(w->exstyle() & (WS_EX_TOOLWINDOW | WS_EX_DLGMODALFRAME)) &&
                 (mirrored(w) ? x >= r.right - frame_size(w) - dp(26) : x < r.left + frame_size(w) + dp(26)))
                 return 3;  // HTSYSMENU
             return 2;  // HTCAPTION
@@ -254,6 +254,16 @@ u64 def_window_proc(Call& c, Window* w, u32 msg, u64 wp, u64 lp, bool ansi) {
         const bool edge = mouse && hit >= 10 && hit <= 17 && edges_can_move(k->style());
         input_state().cursor = system_cursor(edge ? kEdges[hit - 10] : 32512);
         return edge;
+    }
+    case 0x4D: {  // WM_KEYF1: help about this window, which user32 passes on to those around it
+        struct Help { u32 size, type; i32 id; u32 pad; u64 item, context; i32 x, y; };  // HELPINFO
+        const u64 at = heap_alloc(sizeof(Help));
+        Help& help = *gp<Help>(at);
+        help = {sizeof(Help), 1 /*HELPINFO_WINDOW*/, w->child() ? static_cast<i32>(w->f<u64>(wnd::id)) : 0, 0, w->hwnd, 0, input_state().x, input_state().y};
+        for (Window* k = w; k && !help.context; k = k->child() ? k->parent() : k->owner()) help.context = k->help_id;
+        send_message(c, w, 0x53 /*WM_HELP*/, 0, at);
+        heap_free(at);
+        return 0;
     }
     case 0x7b:  // WM_CONTEXTMENU
         if (w->child()) return forward(c, w, msg, wp, lp);
@@ -452,14 +462,20 @@ namespace {
 struct MessageText {
     HeapBlock buf, names[2];
     u64 out = 0, room = 0;  // where text the window gives goes, and how many characters fit
-    bool to_ansi = false;
+    bool to_ansi = false, count = false;
     u64 lp;
 
     MessageText(Call& c, Window* w, u32 msg, u64 wp, u64 lp0, bool from_ansi, bool wants_ansi) : lp(lp0) {
-        if (from_ansi == wants_ansi || !lp0 || lp0 == ~0ull || w->server_proc) return;
+        if (from_ansi == wants_ansi || w->server_proc) return;
+        count = msg == 0x0E || msg == 0x149 || msg == 0x18A;  // WM_GETTEXTLENGTH, CB_GETLBTEXTLEN, LB_GETTEXTLEN
+        to_ansi = from_ansi;
+        if (!count && (!lp0 || lp0 == ~0ull)) return;
         u32 style = w->style();
         bool list = msg >= 0x180 && msg <= 0x1B7, combo = msg >= 0x140 && msg <= 0x163;
-        if ((style & 0x30) && ((list && !(style & 0x40)) || (combo && !(style & 0x200)))) return;  // data, not text
+        if ((style & 0x30) && ((list && !(style & 0x40)) || (combo && !(style & 0x200)))) {  // data, not text
+            count = false;
+            return;
+        }
         switch (msg) {
         case 0x0C: case 0x1A: case 0xC2:                              // WM_SETTEXT, WM_SETTINGCHANGE, EM_REPLACESEL
         case 0x143: case 0x145: case 0x14A: case 0x14C: case 0x14D: case 0x158:  // CB_ with a string
@@ -493,7 +509,6 @@ struct MessageText {
             std::memset(gp<void>(buf.p), 0, room * 2 + 2);
             if (msg == 0xC4) *gp<u16>(buf.p) = static_cast<u16>(room);
             out = lp0;
-            to_ansi = from_ansi;
         }
         lp = buf.p;
     }
@@ -520,6 +535,21 @@ struct MessageText {
         i32 n = static_cast<i32>(send_message(c, w, msg, wp, 0));
         return n < 0 ? 0 : static_cast<u64>(n) * 2 + 1;  // a character is two bytes at most
     }
+    // What the window gives for its text is in its own kind of characters. The length for the caller is that of the text itself:
+    // a character of Chinese, Japanese or Korean is two bytes. `ask` sends the window a message.
+    template <class Ask>
+    u64 finish(u64 r, u32 msg, u64 wp, Ask ask) {
+        if (!count) return finish(r, msg);
+        if (static_cast<i32>(r) <= 0 || static_cast<i32>(r) > 0x100000) return r;
+        HeapBlock text;
+        text.alloc(r * 2 + 4);
+        std::memset(gp<void>(text.p), 0, r * 2 + 4);
+        const u64 n = msg == 0x0E ? ask(0x0D, r + 1, text.p) : ask(msg - 1, wp, text.p);  // the message before asks for the text
+        if (static_cast<i32>(n) <= 0) return 0;
+        const u64 got = std::min<u64>(n, r);
+        return to_ansi ? cp_from_utf16(g_config.acp, std::u16string(gp<char16_t>(text.p), got)).size()
+                       : cp_to_utf16(g_config.acp, std::string(gp<char>(text.p), got)).size();
+    }
     u64 finish(u64 r, u32 msg) {
         if (!out || static_cast<i64>(r) <= 0 || static_cast<i32>(r) < 0) {
             if (out && msg == 0x0D && r == 0) {
@@ -533,6 +563,14 @@ struct MessageText {
         if (to_ansi) {
             std::string s = cp_from_utf16(g_config.acp, std::u16string(gp<char16_t>(buf.p), std::min(r, room)));
             r = std::min<u64>(s.size(), fit);
+            if (r < s.size()) {  // Never return half a multibyte character.
+                const auto* bytes = reinterpret_cast<const unsigned char*>(s.data());
+                for (r = 0; r < fit;) {
+                    const size_t n = cp_char_len(g_config.acp, bytes + r, s.size() - r);
+                    if (n > fit - r) break;
+                    r += n;
+                }
+            }
             std::memcpy(gp<void>(out), s.data(), r);
             if (zero) gp<char>(out)[r] = 0;
         } else {
@@ -542,6 +580,45 @@ struct MessageText {
             if (zero) gp<u16>(out)[r] = 0;
         }
         return r;
+    }
+};
+
+// A character in wParam, for a window of the other kind. One of two bytes comes to an ANSI window as two WM_CHARs: first is that before.
+struct MessageCharacter {
+    u64 wp;
+    u32 first = 0;
+
+    MessageCharacter(u32 msg, u64 wp0, bool from_ansi, bool wants_ansi) : wp(wp0) {
+        if (from_ansi == wants_ansi) return;
+        switch (msg) {
+        case 0x102: case 0xCC:  // WM_CHAR, EM_SETPASSWORDCHAR: user32 has made one character of an ANSI program's bytes
+            if (from_ansi) return;
+            break;
+        case 0x2F: case 0x103: case 0x106: case 0x107: case 0x10F: case 0x120: case 0x286:
+            break;  // WM_CHARTOITEM, WM_DEADCHAR, WM_SYSCHAR, WM_SYSDEADCHAR, WM_IME_COMPOSITION, WM_MENUCHAR, WM_IME_CHAR
+        default: return;
+        }
+        const u32 low = wp & 0xFF, high = wp >> 8 & 0xFF;
+        const u64 rest = msg == 0x2F || msg == 0x120 ? wp & ~0xFFFFull : 0;  // these two have something else beside it
+        if (from_ansi) {
+            std::string s;
+            if (msg == 0x10F || msg == 0x286) {  // the lead byte is the high one
+                if (high) s += static_cast<char>(high);
+                s += static_cast<char>(low);
+            } else {
+                s += static_cast<char>(low);
+                if (high) s += static_cast<char>(high);
+            }
+            const std::u16string u = cp_to_utf16(g_config.acp, s);
+            wp = rest | (u.empty() ? 0 : u[0]);
+            return;
+        }
+        const std::string s = cp_from_utf16(g_config.acp, std::u16string(1, static_cast<char16_t>(wp)));
+        if (s.empty()) return;
+        const u32 lead = static_cast<u8>(s[0]);
+        if (s.size() == 1) wp = rest | lead;
+        else if (msg == 0x102 || msg == 0xCC) first = lead, wp = static_cast<u8>(s[1]);
+        else wp = (wp & ~0xFFFFull) | lead << 8 | static_cast<u8>(s[1]);
     }
 };
 }  // namespace
@@ -619,20 +696,33 @@ NTSYS(NtUserMessageCall) {
         u64 proc = result_info;
         bool proc_ansi = ansi;
         if (!unwrap_proc(proc, proc_ansi)) return 0;
+        const MessageCharacter character(msg, wp, ansi, proc_ansi);
+        wp = character.wp;
+        if (character.first) call_client_proc(c, w, proc, proc_ansi, msg, character.first, lp);
         MessageText text(c, w, msg, wp, lp, ansi, proc_ansi);
-        return text.finish(call_client_proc(c, w, proc, proc_ansi, msg, wp, text.lp), msg);
+        return text.finish(call_client_proc(c, w, proc, proc_ansi, msg, wp, text.lp), msg, wp,
+                           [&](u32 m, u64 a, u64 b) { return call_client_proc(c, w, proc, proc_ansi, m, a, b); });
     }
     bool sends = type == 0x2B1 || type == 0x2B2 || type == 0x2B3 || type == 0x2B7 || type == 0x2B8;
     MessageText text(c, w, sends ? msg : 0, wp, lp, ansi, (w->f<u8>(wnd::state + 2) & 8) != 0);
     lp = text.lp;
+    const MessageCharacter character(sends && !w->server_proc ? msg : 0, wp, ansi, (w->f<u8>(wnd::state + 2) & 8) != 0);
+    wp = character.wp;
+    if (character.first) {
+        if ((type == 0x2B7 || type == 0x2B8) && w->tid != w32(c).tid) send_notify(w, msg, character.first, lp);
+        else send_message(c, w, msg, character.first, lp, timeout);
+        w = window(hwnd);
+        if (!w) return 0;
+    }
     switch (type) {
     case 0x29E:  // FNID_DEFWINDOWPROC
         return def_window_proc(c, w, msg, wp, lp, ansi);
     case 0x2B1: case 0x2B2:  // send
-        return text.finish(send_message(c, w, msg, wp, lp), msg);
+        return text.finish(send_message(c, w, msg, wp, lp), msg, wp, [&](u32 m, u64 a, u64 b) { return send_message(c, w, m, a, b); });
     case 0x2B3: {
         bool ok = true;
-        u64 r = text.finish(send_message(c, w, msg, wp, lp, timeout, &ok, unless_hung), msg);
+        u64 r = text.finish(send_message(c, w, msg, wp, lp, timeout, &ok, unless_hung), msg, wp,
+                            [&](u32 m, u64 a, u64 b) { return ok ? send_message(c, w, m, a, b, timeout, &ok, unless_hung) : 0; });
         if (result_info) {
             *gp<u64>(result_info + 8) = ok;
             *gp<u64>(result_info + 0x10) = r;

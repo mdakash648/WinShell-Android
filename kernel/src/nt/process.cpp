@@ -511,7 +511,13 @@ NTSYS(NtQueryInformationThread) {
             constexpr u32 kSize = 0x2CC;  // WOW64_CONTEXT
             if (!g_wow || th->remote) return st::NOT_SUPPORTED;
             if (len != kSize) return st::INFO_LENGTH_MISMATCH;
-            if (th.get() != t_self && AddressSpace::get().writable(buf, kSize) && cpu_x86_context(*th, gp<u8>(buf))) {
+            if (!AddressSpace::get().writable(buf, kSize)) return st::ACCESS_VIOLATION;
+            // Where the thread is, as for a 64-bit one.
+            u32 flags = *gp<u32>(buf), where = CONTEXT_SERVICE_ACTIVE;
+            if (Context at; th.get() != t_self && flags & CONTEXT_EXCEPTION_REQUEST && nt_success(thread_context(*th, at))) where = at.ContextFlags;
+            flags = context_flags(flags, where);
+            if (th.get() != t_self && cpu_x86_context(*th, gp<u8>(buf))) {
+                *gp<u32>(buf) = flags;
                 if (ret) *ret = kSize;
                 return st::SUCCESS;
             }
@@ -519,8 +525,12 @@ NTSYS(NtQueryInformationThread) {
             if (!th->teb) return st::THREAD_IS_TERMINATING;
             const u64 cpu = *gp<u64>(th->teb + 0x1488);  // TlsSlots[WOW64_TLS_CPURESERVED]
             if (!cpu || !AddressSpace::get().readable(cpu, 4 + kSize)) return st::NOT_SUPPORTED;
-            const u32 flags = *gp<u32>(buf);
             std::memcpy(gp<void>(buf), gp<void>(cpu + 4), kSize);
+#ifdef __aarch64__
+            // The translator has a thread that computes wait in a call of its own. One that called is at the gate, which TEB32.WOW32Reserved names.
+            const u32 eip = *gp<u32>(buf + 0xB8), gate = *gp<u32>(th->teb + *gp<i32>(th->teb + 0x180C) + 0xC0);
+            if (th.get() != t_self && gate && eip - gate >= 16) flags &= ~CONTEXT_SERVICE_ACTIVE;
+#endif
             *gp<u32>(buf) = flags;
             if (ret) *ret = kSize;
             return st::SUCCESS;
@@ -591,13 +601,11 @@ NTSYS(NtQueryInformationThread) {
 }
 
 void impersonate_as(Thread& th, std::shared_ptr<Object> token) {
-    // Some look at TEB.IsImpersonating instead of asking for the token.
-    // A remote thread's TEB address lives in that child's address space and often equals the caller's own TEB.
-    if (!th.remote) {
-        if (std::lock_guard lk(wait_mutex()); th.teb && AddressSpace::get().readable(th.teb, 0x17A0)) {
-            *gp<u32>(th.teb + 0x179C) = token != nullptr;
-            if (g_wow) *gp<u32>(th.teb + kWowTeb + 0xF9C) = token != nullptr;
-        }
+    // Some look at TEB.IsImpersonating instead of asking for the token. A thread of another process has its TEB there: at the same
+    // address here is one of ours, and Chromium gives a token to each child it starts.
+    if (std::lock_guard lk(wait_mutex()); !th.remote && th.teb && AddressSpace::get().readable(th.teb, 0x17A0)) {
+        *gp<u32>(th.teb + 0x179C) = token != nullptr;
+        if (g_wow) *gp<u32>(th.teb + kWowTeb + 0xF9C) = token != nullptr;
     }
     th.token = std::move(token);
 }
@@ -719,7 +727,7 @@ NTSYS(NtRaiseException) {
     if (debug_notify_exception(c.uc, rec, true)) {
         return st::SUCCESS;
     }
-    if (g_verbose >= 1)
+    if (log_again(rec.ExceptionAddress))
         logf("[exception] raised %08x at %llx", rec.ExceptionCode, (unsigned long long)rec.ExceptionAddress);
     crash_seen(c.uc, rec);
     raise_exception(c.uc, rec);
@@ -742,7 +750,7 @@ NTSYS(NtGetContextThread) {
         if (!nt_success(a.status)) return a.status;
         if (a.data.size() < sizeof(Context)) return st::UNSUCCESSFUL;
         std::memcpy(out, a.data.data(), sizeof(Context));
-        out->ContextFlags = flags;
+        out->ContextFlags = context_flags(flags, out->ContextFlags);
         return st::SUCCESS;
     }
     auto* out = gp<Context>(c.arg(1));
@@ -751,11 +759,12 @@ NTSYS(NtGetContextThread) {
     if (th.get() != c.th) {
         s = thread_context(*th, cur);
         if (!nt_success(s)) return s;
-        cur.ContextFlags = flags;
+        cur.ContextFlags = context_flags(flags, cur.ContextFlags);
         std::memcpy(out, &cur, sizeof(cur));
         return st::SUCCESS;
     }
     write_context(c.uc, c.arg(1), flags, st::SUCCESS);  // what the caller sees after the call returns
+    out->ContextFlags = context_flags(flags, CONTEXT_SERVICE_ACTIVE);
     return st::SUCCESS;
 }
 
@@ -1037,7 +1046,7 @@ static NTSTATUS queue_apc(Call& c, u64 h, u64 routine, u64 a1, u64 a2, u64 a3) {
     if (!th) return s;
     std::lock_guard lk(wait_mutex());
     th->apcs.push_back(Apc{routine, a1, a2, a3});
-    wake_waiters();
+    wake_thread(*th);
     return st::SUCCESS;
 }
 
@@ -1069,7 +1078,7 @@ NTSYS(NtAlertThread) {
     if (!th) return s;
     std::lock_guard lk(wait_mutex());
     th->alerted = true;
-    wake_waiters();
+    wake_thread(*th);
     return st::SUCCESS;
 }
 

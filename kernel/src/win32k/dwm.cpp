@@ -30,6 +30,13 @@ u32 dwm_request(u64 data, u32 len) {
             damage(w);
             return 0;
         }
+        case 0x40000022: {  // DwmEnableBlurBehindWindow {function, hwnd:64, DWM_BB_ flags, on, ...}. Nothing is blurred: Windows 8 ended that.
+            Window* w = len >= 0x14 ? window(*gp<u64>(data + 4)) : nullptr;
+            if (!w) return kInvalid;
+            if (*gp<u32>(data + 0x0C) & 1 /*DWM_BB_ENABLE*/) w->sheer = *gp<u32>(data + 0x10) != 0;
+            damage(w);
+            return 0;
+        }
         case 0x40000018: {  // DwmDefWindowProc {function, hwnd:64, message, x, y, wParam:64, lParam:64, -2, result, answered}
             Window* w = len >= 0x34 ? window(*gp<u64>(data + 4)) : nullptr;
             if (!w) return kInvalid;
@@ -43,6 +50,15 @@ u32 dwm_request(u64 data, u32 len) {
             return 0;
         }
         case 0x4000001B: return 0;  // DwmDefWindowProc: the mouse left
+        // DwmSetIconicThumbnail and DwmSetIconicLivePreviewBitmap {function, hwnd:64, width, height, ...}, with the pixels in a view, and
+        // DwmInvalidateIconicBitmaps {function, hwnd:64}: a picture for the taskbar to show of the window. Ours shows the window itself.
+        // The first two are only for a window that said that it has one.
+        case 0x4000003A:
+        case 0x4000003D:
+        case 0x4000003E: {
+            const Window* w = len >= 0x0C ? window(*gp<u64>(data + 4)) : nullptr;
+            return w && (w->gives_picture || what == 0x4000003E) ? 0 : kInvalid;
+        }
     }
     if (g_verbose >= 1) {
         char text[9 * 20 + 1] = {};

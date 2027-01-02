@@ -54,6 +54,11 @@ public:
         u64 p = 0;
         return escape(gpu::Escape::Known, allocation, b, p) && b;
     }
+    gpu::Exchange* crossing(u32 allocation) {  // what other processes have of it, or null: Escape::Crossing
+        u32 b = 0;
+        u64 p = 0;
+        return escape(gpu::Escape::Crossing, allocation, b, p) ? reinterpret_cast<gpu::Exchange*>(p) : nullptr;
+    }
     // Waits, for at most that many microseconds, until the kernel has read all frames that were presented: Escape::Shown. Returns for
     // how many microseconds the last one has been in its window: 0 if it came there only now, or has not yet.
     u32 shown(u32 limit = ~0u) {
@@ -79,6 +84,9 @@ private:
     void publish();
     u32 add_arena(gpu::ArenaKind kind, u64 size);
     void reclaim();
+    u32 next_size(gpu::ArenaKind kind) const;
+    Slice taken(Slice s);
+    void give_back();
 
     gpu::Header* header_ = nullptr;
     u8* ring_ = nullptr;
@@ -86,12 +94,17 @@ private:
     u32 head_ = 0, published_head_ = 0, cached_tail_ = 0, cached_completed_ = 0;
     u32 pending_ = 0, serial_ = 1;
     std::vector<u8*> bases_{nullptr};
+    struct Arena { u64 size; u32 used, last; u8 kind; };  // in bytes; when a piece was last taken
+    std::vector<Arena> arenas_{1};              // by the same numbers
+    u32 looked_ = 0;
+    bool keeps_ = false;                        // the kernel takes none back
 
     struct Range { u32 arena, offset, size; };
     struct Pool {
         std::vector<Slice> free[16];  // of 256 bytes, 512, ... up to 4 MB
         Range bump{};
         std::vector<Range> big;       // free parts of the arenas for larger ones
+        u64 size = 0;                 // of its arenas together
     } pools_[2];
     struct Used { Slice slice; u32 serial; };
     std::vector<Used> used_;          // power-of-two ring buffer in submission order

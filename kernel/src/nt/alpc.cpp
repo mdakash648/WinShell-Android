@@ -114,6 +114,7 @@ constexpr u16 LPC_REQUEST = 1, LPC_REPLY = 2, LPC_DATAGRAM = 3, LPC_PORT_CLOSED 
 constexpr u32 ALPC_MSGFLG_RELEASE_MESSAGE = 0x10000, ALPC_MSGFLG_SYNC_REQUEST = 0x20000,
               ALPC_MSGFLG_WAIT_ALERTABLE = 0x200000;
 constexpr u32 RESERVE = 0x80000000;  // in a message's identity: what follows is not one, but one of the port's reserves
+constexpr u32 WAITABLE_PORT = 0x40000;  // in ALPC_PORT_ATTRIBUTES.Flags: threads and wait packets can wait for it. CoreMessaging.dll's are
 constexpr u32 PORT_INDIRECT_HANDLES = 0x2000000;  // in ALPC_PORT_ATTRIBUTES.Flags
 constexpr u32 ALPC_SYNC_CONNECTION = 0x20000;
 
@@ -771,9 +772,11 @@ NTSTATUS wait_until(Call& c, u64 timeout_ptr, bool alertable, F ready) {
             return st::USER_APC;
         }
         if (timed && Clock::now() >= deadline) return st::TIMEOUT;
+        if (alertable && c.th) c.th->waits_for_mail = true;
         lk.unlock();
         ke::wait_mail(seen, timed ? &deadline : nullptr);
         lk.lock();
+        if (c.th) c.th->waits_for_mail = false;
     }
 }
 
@@ -811,7 +814,7 @@ NTSTATUS send_message(Port* p, u32 flags, u64 send, u64 attrs, u32& wait_id) {
             wake_self();
             return st2::REQUEST_CANCELED;
         }
-        m->type = flags & ALPC_MSGFLG_SYNC_REQUEST ? LPC_REQUEST : LPC_REPLY;
+        m->type = flags & ALPC_MSGFLG_RELEASE_MESSAGE ? LPC_REPLY : LPC_REQUEST;  // one that can be answered again is a request
     } else {
         // A server that sends to its connection port writes to itself: it wakes one of its threads.
         Port* client = p->kind == Port::Server ? p->peer : p;
@@ -1342,24 +1345,6 @@ NTSYS(NtAlpcAcceptConnectPort) {
     return st::SUCCESS;
 }
 
-// What one of the kernel's own ports still has to say after NtAlpcDisconnectPort.
-bool read_closing(Call& c, PortObject& po) {
-    const u64 recv = c.arg(4);
-    {
-        std::lock_guard lk(wait_mutex());
-        if (!recv || !po.closing) return false;
-        po.closing = false;
-    }
-    Incoming in;
-    in.pid = process().pid;
-    in.tid = c.th->tid;
-    in.data.assign(pm::Size, 0);
-    in.data[pm::TotalLength] = pm::Size;
-    in.data[pm::Type] = LPC_PORT_CLOSED;
-    give(nullptr, in, recv, c.arg(6), short_message(c.arg32(1)));
-    return true;
-}
-
 // NtAlpcSendWaitReceivePort(PortHandle, Flags, SendMessage, SendMessageAttributes, ReceiveMessage,
 //                           BufferLength, ReceiveMessageAttributes, Timeout)
 NTSYS(NtAlpcSendWaitReceivePort) {
@@ -1367,7 +1352,8 @@ NTSYS(NtAlpcSendWaitReceivePort) {
     auto po = port_of(c.arg(0), s);
     if (!po) return s;
     if (!po->port) {
-        if (!c.arg(2) && read_closing(c, *po)) return st::SUCCESS;
+        if (!c.arg(2) && po->completion) return st::UNSUCCESSFUL;  // nothing ever arrives there, and nobody waits for it, as below
+        if (c.arg(2) && (c.arg32(1) & ALPC_MSGFLG_SYNC_REQUEST)) po->answers++;
         return po->pdc ? pdc_send(c) : po->sessions ? sessions_send(c) : po->dwm ? dwm_send(c) : po->monitor ? monitor_send(c) : csr_send(c);
     }
     Port* p = po->port;
@@ -1407,9 +1393,9 @@ NTSYS(NtAlpcSendWaitReceivePort) {
                     result = st2::PORT_DISCONNECTED;
                     return true;
                 }
-                // A port whose messages are announced at a completion port has them fetched, and nobody waits here, whatever the
-                // timeout: another thread may have been faster.
-                if (po->completion) {
+                // A port whose messages are announced, at a completion port or to who waits for the port itself, has them fetched, and
+                // nobody waits here, whatever the timeout: another thread may have been faster.
+                if (po->completion || (p->flags & WAITABLE_PORT)) {
                     result = st::UNSUCCESSFUL;
                     return true;
                 }
@@ -1457,17 +1443,8 @@ NTSYS(NtAlpcDisconnectPort) {
     NTSTATUS s;
     auto po = port_of(c.arg(0), s);
     if (!po) return s;
+    if (!po->port) return st::SUCCESS;  // who disconnects gets no message of it
     std::lock_guard lk(wait_mutex());
-    if (!po->port) {
-        // The only message that ever arrives at one of the kernel's own. umpdc waits for it, when a program no longer wants to
-        // know that the system sleeps.
-        if (po->announced) return st::SUCCESS;
-        po->announced = 1;
-        po->closing = true;
-        if (po->completion) iocp_post(po->completion.get(), po->key, 0, 0, 0);
-        wake_self();
-        return st::SUCCESS;
-    }
     Guard g;
     disconnect(po->port);
     wake_self();
@@ -1559,9 +1536,9 @@ NTSYS(NtAlpcQueryInformation) {
             if (len < 0x10 || !po) return st::INFO_LENGTH_MISMATCH;
             const Port* p = po->port;
             *gp<u32>(info) = p ? p->flags : 0;
-            // How many messages came, the answers to synchronous requests too. rpcrt4 and umpdc free what they have for a
-            // port once they have seen as many.
-            *gp<u32>(info + 4) = p ? p->arrivals + p->answers : po->announced;
+            // How many messages came, the answers to the connection and to synchronous requests too. rpcrt4 and umpdc free what
+            // they have for a port once they have seen as many.
+            *gp<u32>(info + 4) = p ? p->arrivals + p->answers : po->answers.load();
             *gp<u64>(info + 8) = p ? p->context : 0;
             if (ret) *ret = 0x10;
             return st::SUCCESS;
@@ -1702,8 +1679,8 @@ NTSYS(NtAlpcDeletePortSection) { return st::SUCCESS; }
 // NtAlpcCreateSectionView(PortHandle, Flags, ALPC_DATA_VIEW_ATTR {Flags, SectionHandle, ViewBase, ViewSize})
 NTSYS(NtAlpcCreateSectionView) {
     NTSTATUS s;
-    auto po = port_of(c.arg(0), s);
-    if (!po || !po->port) return s;
+    auto po = port_of(c.arg(0), s);  // the kernel's own ports take views as well: that of the desktop window manager gets pictures in them
+    if (!po) return s;
     const Attribute a{c.arg(2), false, programs_own(c.arg(2))};
     u64 size = align_up(a.wide(0x18), kPage);
     if (!size || size > (64u << 20)) return st::INVALID_PARAMETER;

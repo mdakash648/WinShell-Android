@@ -12,6 +12,7 @@
 #include "../syscall.hpp"
 #include "../vm.hpp"
 #include "draw.hpp"
+#include "menu.hpp"
 #include "refresh.hpp"
 #include "window.hpp"
 #include "../boot.hpp"
@@ -225,6 +226,7 @@ NTSYS(NtUserCreateAcceleratorTable) {
     }
     u64 obj = heap_alloc(0x10);
     u64 h = handle_alloc(TYPE_ACCELTABLE, obj, w32(c).tid);
+    if (!h) return heap_free(obj), set_last_error(c, 1158), 0;
     *gp<u64>(obj) = h;
     accels()[h] = AccelTable{current_pid(), svector<Accel>(v.begin(), v.end())};
     return h;
@@ -254,6 +256,51 @@ NTSYS(NtUserDestroyAcceleratorTable) {
     return 1;
 }
 
+// A shortcut whose command is in a menu is another way to choose that item: the window hears of the menu as if it was opened, because many
+// programs gray their items only then, and an item that is grayed gets no command. What is told, and when there is no command, is as
+// Windows 11 does it; Microsoft's page has it otherwise for a window that is disabled or minimized and for a captured mouse.
+static void run_shortcut(Call& c, u64 hwnd, u32 cmd) {
+    Window* w = window(hwnd);
+    // The item, and at which place of the menu itself the submenu is that it is in, or -1.
+    const auto find = [&](Menu* m, i32& in) -> MenuItem* {
+        in = -1;
+        MenuItem* x = find_menu_item(m, cmd, false);
+        if (!x || x->separator()) return nullptr;
+        for (size_t i = 0; i < m->items.size() && in < 0; ++i)
+            if (m->items[i].sub && find_menu_item(menu_of(m->items[i].sub), cmd, false) == x) in = static_cast<i32>(i);
+        return x;
+    };
+    const auto tell = [&](u32 msg, u64 wp, u64 lp) { send_message(c, window(hwnd), msg, wp, lp); };
+    i32 in = -1;
+    bool system = false;
+    Menu* m = w->child() ? nullptr : menu_of(w->menu);  // a child window has no menu bar
+    MenuItem* x = find(m, in);
+    if (!x && (w->has_sysmenu || (w->style() & WS_SYSMENU))) {
+        // Only for Windows' own commands is the menu made, and brought up to date: that takes back what the program grayed in it.
+        const bool none = cmd >= 0xF000 && !system_menu(c, w);
+        x = find(m = menu_of(w->sysmenu), in);
+        system = x || none;  // without room for the menu, the command goes on without it
+    }
+    u64 popup = 0;
+    bool refused = false, kept = false;
+    if (x) {
+        const u64 root = m->h;
+        popup = system ? root : in >= 0 ? m->items[static_cast<size_t>(in)].sub : 0;
+        const u64 place = system ? 0 : static_cast<u64>(in);
+        tell(0x116 /*WM_INITMENU*/, root, 0);
+        if (popup) tell(0x117 /*WM_INITMENUPOPUP*/, popup, place);
+        // The program can do anything to the window and its menus while it has a message, so nothing from before is used after one.
+        if (!(w = window(hwnd)) || w->dead) return;
+        m = menu_of(root);
+        x = find(m, in);
+        kept = x || !m || !menu_of(popup);  // a popup that lost the item is not told of its end, one that is gone is
+        const bool gray = x && ((x->state | (in >= 0 && !system ? m->items[static_cast<size_t>(in)].state : 0)) & MFS_GRAYED);
+        refused = gray || !enabled(w) || queue_of(w32(c).tid).capture || (!system && (w->style() & WS_MINIMIZE));
+    }
+    if (!refused) tell(system ? 0x112 /*WM_SYSCOMMAND*/ : 0x111 /*WM_COMMAND*/, system ? cmd : (1ull << 16) | cmd, system ? 0x10000 : 0);
+    if (popup && kept) tell(0x125 /*WM_UNINITMENUPOPUP*/, popup, system ? 0x20000000 : 0);
+}
+
 // NtUserTranslateAccelerator(hwnd, haccel, MSG*): WM_KEYDOWN / WM_SYSKEYDOWN with the
 // modifiers held -> WM_COMMAND (HIWORD 1).
 NTSYS(NtUserTranslateAccelerator) {
@@ -275,10 +322,7 @@ NTSYS(NtUserTranslateAccelerator) {
             if (want != mods) continue;
         }
         // Alt and a menu's letter come here too when the key matches; menus are told first.
-        if (enabled(w)) {
-            bool sys = (a.cmd & 0xF000) == 0xF000 && a.cmd >= 0xF000;
-            send_message(c, w, sys ? 0x112 : 0x111 /*WM_COMMAND*/, sys ? a.cmd : (1ull << 16) | a.cmd, 0);
-        }
+        run_shortcut(c, w->hwnd, a.cmd);
         return 1;
     }
     return 0;
@@ -510,7 +554,7 @@ NTSYS(NtUserChildWindowFromPointEx) {
     if (!in(w->client())) return 0;
     u32 fl = c.arg32(2);
     for (Window* k = w->first_child(); k; k = k->next()) {
-        if (!in(k->rect()) || ((fl & 1) && !k->visible()) || ((fl & 2) && (k->style() & WS_DISABLED)) ||
+        if (!in_window(k, x, y) || ((fl & 1) && !k->visible()) || ((fl & 2) && (k->style() & WS_DISABLED)) ||
             ((fl & 4) && (k->exstyle() & WS_EX_TRANSPARENT)))
             continue;
         return k->hwnd;
@@ -522,12 +566,10 @@ NTSYS(NtUserRealChildWindowFromPoint) {
     if (!w) return 0;
     i32 x, y;
     split_point(c.arg(1), x, y);
-    x = screen_x(w, x);
+    x += w->client().left;  // from the left in a mirrored window too, unlike above
     y += w->client().top;
-    for (Window* k = w->first_child(); k; k = k->next()) {
-        const Rect& r = k->rect();
-        if (k->visible() && x >= r.left && x < r.right && y >= r.top && y < r.bottom) return k->hwnd;
-    }
+    for (Window* k = w->first_child(); k; k = k->next())
+        if (k->visible() && in_window(k, x, y)) return k->hwnd;
     return w->hwnd;
 }
 
@@ -649,10 +691,12 @@ NTSYS(NtUserEndDeferWindowPosEx) {
 NTSYS(NtUserSetLayeredWindowAttributes) {
     Window* w = window(c.arg(0));
     if (!w) return 0;
+    const bool framed = w->opaque_frame();
     w->colorkey = to_pixel(c.arg32(1) & 0xFFFFFF);
     w->alpha = (c.arg32(3) & 2) ? static_cast<u8>(c.arg32(2)) : 255;
     w->layered = static_cast<u8>(0x80 | (c.arg32(3) & 3) | 8);
     if (w->own_picture) w->own_picture = false, ++layout_generation();  // its DCs draw again
+    if (framed != w->opaque_frame() && w->top_level() && (w->style() & WS_CAPTION) == WS_CAPTION) draw_frame(w);
     damage(w);
     return 1;
 }
@@ -708,16 +752,26 @@ NTSYS(NtUserSetWindowRgn) {
     if (!w) return 0;
     auto r = get_region(c.arg(1));
     damage(w);
+    Rects less = w->top_level() ? Rects{} : window_extent(w);
     w->has_shape = r != nullptr;
     w->shape.clear();
     if (r) w->shape.assign(r->rects.begin(), r->rects.end());
     if (mirrored(w))
         for (Rect& k : w->shape) k = Rect{w->rect().width() - k.right, k.top, w->rect().width() - k.left, k.bottom};
+    w->f<u64>(wnd::shape) = r ? shape_handle(w->hwnd) : 0;
     ++layout_generation();
     damage(w);
     // The window hears of it as of a new frame, and is asked anew how much of it the client area takes: LINE takes its title bar away then.
     set_window_pos(c, w, 0, 0, 0, 0, 0, 0x37 /*NOSIZE, NOMOVE, NOZORDER, NOACTIVATE, FRAMECHANGED*/ | (c.arg32(2) ? 0 : 0x8 /*NOREDRAW*/));
-    if (!w->dead && (c.arg32(2) || w->top_level())) invalidate(w, nullptr, true, true);  // more of it may be seen now
+    if (w->dead) return 1;
+    if (c.arg32(2) || w->top_level()) invalidate(w, nullptr, true, true);  // more of it may be seen now
+    // What is behind a child shows where that is no more.
+    if (!less.empty())
+        for (const Rect& k : window_extent(w)) subtract(less, k);
+    if (c.arg32(2) && !less.empty() && w->visible()) {
+        const Rect gone = bounds(less);
+        invalidate(w->parent(), &gone, true, true);
+    }
     return 1;
 }
 NTSYS(NtUserGetWindowRgnEx) {
@@ -759,10 +813,24 @@ NTSYS(NtUserGetControlColor) {
     return send_message(c, p, c.arg32(3), c.arg(2), w->hwnd);
 }
 
+// NtUserSetWindowContextHelpId(hwnd, id), and the other way: what the window's own help is, for WM_HELP
+NTSYS(NtUserSetWindowContextHelpId) {
+    Window* w = window(c.arg(0));
+    if (!w) return set_last_error(c, 1400), 0;  // ERROR_INVALID_WINDOW_HANDLE
+    w->help_id = c.arg32(1);
+    return 1;
+}
+NTSYS(NtUserGetWindowContextHelpId) {
+    Window* w = window(c.arg(0));
+    if (!w) return set_last_error(c, 1400), 0;
+    return w->help_id;
+}
+
 // NtUserGetComboBoxInfo(hwnd, COMBOBOXINFO*): the combo box answers for itself
 NTSYS(NtUserGetComboBoxInfo) {
     Window* w = window(c.arg(0));
-    return w && c.arg(1) ? send_message(c, w, 0x164 /*CB_GETCOMBOBOXINFO*/, 0, c.arg(1)) : 0;
+    if (!w) return set_last_error(c, 1400), 0;  // ERROR_INVALID_WINDOW_HANDLE
+    return c.arg(1) ? send_message(c, w, 0x164 /*CB_GETCOMBOBOXINFO*/, 0, c.arg(1)) : 0;
 }
 NTSYS(NtUserGetListBoxInfo) {
     Window* w = window(c.arg(0));
@@ -1015,13 +1083,15 @@ NTSYS(NtUserSetGestureConfig) { return 1; }
 NTSYS(NtUserPhysicalToLogicalDpiPointForWindow) { return window(c.arg(0)) != nullptr; }
 NTSYS(NtUserLogicalToPhysicalDpiPointForWindow) { return window(c.arg(0)) != nullptr; }
 NTSYS(NtUserCompositionInputSinkLuidFromPoint) { return 0; }  // there are none
-// NtUserSetWindowCompositionAttribute(hwnd, {as below}): 26 is a BOOL for a dark caption. dwmapi's DWMWA_USE_IMMERSIVE_DARK_MODE comes here too.
+// NtUserSetWindowCompositionAttribute(hwnd, {as below}): 3 is a BOOL for no motion, 9 one for DWMWA_HAS_ICONIC_BITMAP, 26 one for a dark caption. dwmapi's DWMWA_USE_IMMERSIVE_DARK_MODE comes here too.
 NTSYS(NtUserSetWindowCompositionAttribute) {
     Window* w = window(c.arg(0));
     if (!w || !c.arg(1)) return 0;
     const u32 what = *gp<u32>(c.arg(1));
     const u64 data = *gp<u64>(c.arg(1) + 8), size = *gp<u32>(c.arg(1) + 0x10);
     PN_TRACE("[win32k] window %llx: composition attribute %u", static_cast<unsigned long long>(w->hwnd), what);
+    if (what == 9 && data && size >= 4) w->gives_picture = *gp<u32>(data) != 0;
+    if (what == 3 && data && size >= 4) w->still = *gp<u32>(data) != 0;
     if (what == 26 && data && size >= 4 && w->dark != (*gp<u32>(data) != 0)) {
         w->dark = !w->dark;
         if (w->menu && !w->child()) w->ncpaint = true, invalidate(w, nullptr, false, false);  // the program paints its bar, or does no more
@@ -1066,7 +1136,17 @@ NTSYS(NtUserCreateActivationObject) {
     if (c.arg(2)) *gp<u64>(c.arg(2)) = process | next++;
     return 1;
 }
-NTSYS(NtUserEnableMouseInPointerForWindow) { return 1; }
+NTSYS(NtUserEnableMouseInPointerForWindow) {
+    auto fail = [&](u32 error) -> u64 { set_last_error(c, error); return 0; };
+    Window* w = window(c.arg(0));
+    if (!w || w->hwnd != c.arg(0) || w->dead || w->destroying) return fail(1400);
+    if (w->pid != current_pid()) return fail(5);
+    if (c.arg32(1) > 1) return fail(87);
+    auto policy = c.arg32(1) ? Window::PointerEnabled : Window::PointerDisabled;
+    if (w->pointer_policy != Window::PointerUnset && w->pointer_policy != policy) return fail(5);
+    w->pointer_policy = policy;
+    return 1;
+}
 
 // Anchor and size are already in the guest's screen coordinates, including its DPI.
 NTSYS(NtUserCalculatePopupWindowPosition) {

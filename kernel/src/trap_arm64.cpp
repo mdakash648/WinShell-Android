@@ -544,11 +544,12 @@ void cpu_exception(ucontext_t* uc, Fault& f) {
             rec.NumberParameters = 2;
             rec.ExceptionInformation[0] = kind;
             rec.ExceptionInformation[1] = addr;
-            if (g_verbose >= 1)
+            const bool tell = log_again(pc);  // a program that looks where there is memory comes for each byte
+            if (tell)
                 logf("[exception] %s (%s %llx) at pc=%llx",
                      rec.ExceptionCode == st::DATATYPE_MISALIGNMENT ? "unaligned" : "access violation",
                      kind == 1 ? "write" : kind == 8 ? "execute" : "read", (unsigned long long)addr, (unsigned long long)pc);
-            if (g_verbose >= 1) {
+            if (tell) {
                 MemInfo m;
                 if (kind != 8 && AddressSpace::get().query(addr & ~0xFFFull, m))
                     logf("[exception]   there: %s from %llx, %llx bytes, protection %x, of %llx", m.State == MEM_COMMIT ? "memory" : m.State == MEM_RESERVE ? "reserved" : "nothing",
@@ -802,7 +803,8 @@ bool translating(const Thread& th, ucontext_t* uc) {
 }
 
 bool cpu_going_to_translator(ucontext_t* uc) {
-    if (!g_ec || uc->uc_mcontext.pc != g_ntdll.KiUserEmulationDispatcher) return false;
+    if (!g_ec) return false;
+    if (uc->uc_mcontext.pc != g_ntdll.KiUserEmulationDispatcher) return !ec_native(uc->uc_mcontext.pc);  // it came out to be stopped
     Context ctx;  // on its way there: still where it was
     std::memcpy(&ctx, gp<void>(uc->uc_mcontext.sp), sizeof ctx);
     context_to_uc(ctx, uc);

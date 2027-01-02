@@ -5,39 +5,32 @@
 #include <cstring>
 #include <string>
 
+#include "../../../driver/common/status.hpp"
 #include "../fs.hpp"
+#include "../linux.hpp"
 #include "../log.hpp"
 #include "../win32k/host.hpp"
 #include "../win32k/window.hpp"
 
 namespace pn {
 
-struct AndroidHardwareOut {
-    u32 seq;
-    u32 flags;
-    u32 volume;
-    u32 brightness;
-    char ssid[64];
-};
-
-static bool is_digits(const std::string &s, size_t max_len) {
+static bool is_digits(const std::string& s, size_t max_len) {
     return !s.empty() && s.size() <= max_len &&
            std::all_of(s.begin(), s.end(), [](char c) { return c >= '0' && c <= '9'; });
 }
 
-NTSTATUS android_ioctl(u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u64 &info) {
+NTSTATUS android_ioctl(u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u64& info) {
     info = 0;
-    if (code == 0x222004) {
-        if (!out || out_len < sizeof(AndroidHardwareOut)) return st::BUFFER_TOO_SMALL;
-        AndroidHardwareOut hw{};
-        hw.seq = win32k::display().hw_seq.load(std::memory_order_acquire);
-        hw.flags = win32k::display().hw_flags.load(std::memory_order_relaxed);
-        hw.volume = win32k::display().hw_volume.load(std::memory_order_relaxed);
-        hw.brightness = win32k::display().hw_brightness.load(std::memory_order_relaxed);
-        std::memcpy(hw.ssid, win32k::display().hw_ssid, sizeof(hw.ssid));
-        hw.ssid[sizeof(hw.ssid) - 1] = 0;
-        std::memcpy(gp<void>(out), &hw, sizeof(hw));
-        info = sizeof(hw);
+    if (code == phone_status::kIoctlQuery) {
+        if (!out || out_len < sizeof(phone_status::Info)) return st::BUFFER_TOO_SMALL;
+        phone_status::Info copy{};
+        {
+            win32k::UserGuard g;
+            copy = win32k::display().phone;
+        }
+        if (on_linux()) copy.flags |= phone_status::kManyProcesses;
+        std::memcpy(gp<void>(out), &copy, sizeof copy);
+        info = sizeof copy;
         return st::SUCCESS;
     }
     if (code != 0x222000) return st::INVALID_DEVICE_REQUEST;
@@ -47,16 +40,32 @@ NTSTATUS android_ioctl(u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u64 &
     const std::u16string verb = text.substr(0, tab);
     std::string what = narrow(text.substr(tab + 1));
     if (verb == u"menu") return win32k::tell_display("menu ") ? st::SUCCESS : 0xC00000A3 /* STATUS_DEVICE_NOT_READY */;
-    if (verb == u"hw_sync") return win32k::tell_display("hw_sync ") ? st::SUCCESS : 0xC00000A3;
-    if (verb == u"wifi_panel") return win32k::tell_display("wifi_panel ") ? st::SUCCESS : 0xC00000A3;
-    if (verb == u"bluetooth_panel") return win32k::tell_display("bluetooth_panel ") ? st::SUCCESS : 0xC00000A3;
-    if (verb == u"volume" || verb == u"brightness" || verb == u"mute") {
+    if (verb == u"hw_sync") return win32k::tell_display("hw_sync ") ? st::SUCCESS : 0xC00000A3 /* STATUS_DEVICE_NOT_READY */;
+    if (verb == u"wifi_panel") return win32k::tell_display("wifi_panel ") ? st::SUCCESS : 0xC00000A3 /* STATUS_DEVICE_NOT_READY */;
+    if (verb == u"bluetooth_panel") return win32k::tell_display("bluetooth_panel ") ? st::SUCCESS : 0xC00000A3 /* STATUS_DEVICE_NOT_READY */;
+    if (verb == u"volume" || verb == u"mute") {
         if (!is_digits(what, 3)) return st::INVALID_PARAMETER;
-        return win32k::tell_display(narrow(verb) + " " + what) ? st::SUCCESS : 0xC00000A3;
+        return win32k::tell_display(narrow(verb) + " " + what) ? st::SUCCESS : 0xC00000A3 /* STATUS_DEVICE_NOT_READY */;
+    }
+    if (verb == u"external" || verb == u"mouse" || verb == u"keyboard" || verb == u"awake" || verb == u"status") {
+        return win32k::tell_display(narrow(verb) + " ") ? st::SUCCESS : 0xC00000A3 /* STATUS_DEVICE_NOT_READY */;
+    }
+    if (verb == u"settings") {
+        if (what != "internet" && what != "bluetooth" && what != "nfc" && what != "battery_saver" && what != "sound")
+            return st::INVALID_PARAMETER;
+        return win32k::tell_display("settings " + what) ? st::SUCCESS : 0xC00000A3 /* STATUS_DEVICE_NOT_READY */;
+    }
+    if (verb == u"brightness") {
+        if (!is_digits(what, 3)) return st::INVALID_PARAMETER;
+        return win32k::tell_display("brightness " + what) ? st::SUCCESS : 0xC00000A3 /* STATUS_DEVICE_NOT_READY */;
     }
     if (verb == u"taskbar") {  // where its button for the app's menu is, a number
         if (!is_digits(what, 4)) return st::INVALID_PARAMETER;
         return win32k::tell_display("taskbar " + what) ? st::SUCCESS : 0xC00000A3 /* STATUS_DEVICE_NOT_READY */;
+    }
+    if (verb == u"carried") {  // files from outside that are dragged here: which ones, and what the window under the pointer would do with them
+        if (what.empty() || what.size() > 20 || !std::all_of(what.begin(), what.end(), [](char c) { return (c >= '0' && c <= '9') || c == ' '; })) return st::INVALID_PARAMETER;
+        return win32k::tell_display("carried " + what) ? st::SUCCESS : 0xC00000A3 /* STATUS_DEVICE_NOT_READY */;
     }
     if (verb == u"eject") return disc_eject();
     if (verb != u"open" && verb != u"share" && verb != u"mount") return st::INVALID_PARAMETER;

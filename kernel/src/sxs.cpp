@@ -9,7 +9,8 @@
 // The others are private, a directory next to the program with a manifest that lists its DLLs, or shared: installers
 // put these into WinSxS (driver/sxs). The context then says where the DLLs are. A private assembly can also name COM
 // classes, the interfaces that have a proxy, and type libraries: the program then finds these in the context instead
-// of the registry (COM without registration). For a class written for .NET that says which assembly has it.
+// of the registry (COM without registration). For a class written for .NET that says which assembly has it. Classes of the
+// Windows Runtime are named the same way, as programs do that bring the Windows App SDK with them.
 //
 // The layouts are the documented ACTIVATION_CONTEXT_* structures; offsets are from the start of the
 // data, or of the section inside a section.
@@ -23,7 +24,9 @@
 #include <set>
 
 #include "boot.hpp"
+#include "cpu.hpp"
 #include "fs.hpp"
+#include "image.hpp"
 #include "log.hpp"
 #include "vm.hpp"
 
@@ -155,6 +158,10 @@ struct ComName {
     std::u16string name;
     Guid id;
 };
+struct RuntimeClass {
+    std::u16string name, dll;
+    u32 threading;  // 0 both, 1 STA, 2 MTA
+};
 struct Assembly {
     std::u16string identity, manifest;
 };
@@ -164,6 +171,7 @@ struct Assemblies {
     std::vector<ComInterface> interfaces;
     std::vector<ComLibrary> libraries;
     std::vector<ComName> names;
+    std::vector<RuntimeClass> runtime;
     std::vector<Assembly> managed;   // those with classes for .NET
     std::vector<std::string> needs;  // the assemblies a manifest depends on
 };
@@ -263,6 +271,12 @@ void read_manifest(const std::string& xml, const std::u16string& directory, cons
         } else if (name == "progid" && made) {
             const size_t to = xml.find('<', at);
             if (to != std::string::npos) out.names.push_back({widen(xml.substr(at + 1, to - at - 1)), made->id});
+        } else if (name == "activatableClass" && !file.empty()) {
+            // One of these in any case. Windows does not take a manifest that says something else, or nothing.
+            std::string model = value("threadingModel");
+            for (char& c : model) c = static_cast<char>(std::tolower(static_cast<u8>(c)));
+            const u32 threading = model == "both" ? 0 : model == "sta" ? 1 : model == "mta" ? 2 : 3;
+            if (const std::string id = value("name"); !id.empty() && threading < 3) out.runtime.push_back({widen(id), file, threading});
         } else if (name == "typelib" && !file.empty()) {
             ComLibrary l{};
             if (!parse_guid(value("tlbid"), l.id)) continue;
@@ -325,9 +339,9 @@ Assemblies private_assemblies(const std::u16string& program, const std::string& 
         ResolvedPath rp;
         return !nt_success(resolve_nt_path(u"\\??\\" + p.directory + p.dll, rp)) || !rp.exists;
     });
-    if (!out.dlls.empty() || !out.classes.empty() || !out.interfaces.empty())
-        PN_INFO("[sxs] %zu assemblies: %zu files, %zu classes, %zu interfaces, %zu type libraries", seen.size(), out.dlls.size(),
-                out.classes.size(), out.interfaces.size(), out.libraries.size());
+    if (!out.dlls.empty() || !out.classes.empty() || !out.interfaces.empty() || !out.runtime.empty())
+        PN_INFO("[sxs] %zu assemblies: %zu files, %zu classes, %zu interfaces, %zu type libraries, %zu runtime classes", seen.size(),
+                out.dlls.size(), out.classes.size(), out.interfaces.size(), out.libraries.size(), out.runtime.size());
     return out;
 }
 
@@ -343,7 +357,9 @@ void add_shared_dlls(std::vector<Private>& out, u64 base) {
     u32 nt;
     std::memcpy(&nt, gp<u8>(base) + 0x3C, 4);
     const u16 machine = *gp<u16>(base + nt + 4);
-    const std::string processor = machine == 0x14C ? "x86_" : machine == 0x8664 ? "amd64_" : "arm64_";
+    // A .NET program for any processor is a 32-bit file that runs as a 64-bit process, and loads that processor's DLLs.
+    const bool x86 = machine == 0x14C && g_wow;
+    const std::string processor = x86 ? "x86_" : machine == 0x8664 || (machine == 0x14C && kMachine == 0x8664) ? "amd64_" : "arm64_";
     struct Shared {
         std::array<u32, 4> version;
         std::u16string directory;
@@ -428,7 +444,7 @@ std::vector<u8> default_activation_context(const std::u16string& program, u64 ba
     std::vector<Private>& dlls = said_by.dlls;
     add_shared_dlls(dlls, base);
     std::sort(dlls.begin(), dlls.end(), [](auto& a, auto& b) { return hash_x65599(a.dll) < hash_x65599(b.dll); });
-    u32 head = o.reserve(0x20), toc = o.reserve(0x10), entries = o.reserve(9 * 0x10);
+    u32 head = o.reserve(0x20), toc = o.reserve(0x10), entries = o.reserve(10 * 0x10);
     // The assembly roster: entry 0 is unused, 1 is the program, 2 the common controls. The others are those that .NET is
     // to find by their identity.
     std::vector<Assembly> listed = {{u"PocketNT.Program,type=\"win32\",version=\"1.0.0.0\"", {}}, {kIdentity, {}}};
@@ -587,17 +603,33 @@ std::vector<u8> default_activation_context(const std::u16string& program, u64 ba
     }
     o.put(ids, {0x64487353, 0x2C, 1, 1, 3, count, ids_list - ids, 1, 0, 0, 0});
 
+    const u32 ids_end = static_cast<u32>(o.b.size());
+
+    // Section 12: the classes of the Windows Runtime, by name: {size, flags, the length and place of the DLL's name, threading model}.
+    std::vector<RuntimeClass>& runtime = said_by.runtime;
+    std::stable_sort(runtime.begin(), runtime.end(), [](auto& a, auto& b) { return hash_x65599(a.name) < hash_x65599(b.name); });
+    count = static_cast<u32>(runtime.size());
+    const u32 rt = o.reserve(0x2C), rt_list = o.reserve(count * 0x18);
+    for (u32 i = 0; i < count; ++i) {
+        const RuntimeClass& k = runtime[i];
+        const u32 key = o.str(k.name), file = o.str(k.dll), d = o.reserve(0x14);
+        o.put(d, {0x14, 0, static_cast<u32>(k.dll.size() * 2), file - rt, k.threading});
+        o.put(rt_list + i * 0x18, {hash_x65599(k.name), key - rt, static_cast<u32>(k.name.size() * 2), d - rt, 0x14, 1});
+    }
+    o.put(rt, {0x64487353, 0x2C, 1, 1, 3, count, rt_list - rt, 1, 0, 0, 0});
+
     u32 total = static_cast<u32>(o.b.size());
     o.put(assemblies, {1, 0, 0, 0, 0, 0});  // invalid
     o.put(roster, {0x14, 1, known_assemblies + 1, assemblies, info});
-    // {section, where, its size, 1 for one by names and 2 for one by GUIDs}; those of COM only for who has them.
+    // {section, where, its size, 1 for one by names and 2 for one by GUIDs}; those of COM and of the Windows Runtime only for who has them.
     std::vector<std::array<u32, 4>> sections = {{1, info, info_end - info, 1}, {2, redirect, redirect_end - redirect, 1}, {3, sec, classes_end - sec, 1}};
     if (!said_by.classes.empty()) sections.push_back({4, com_classes.at, com_classes.size, 2});
     if (!said_by.interfaces.empty()) sections.push_back({5, com_interfaces.at, com_interfaces.size, 2});
     if (!said_by.libraries.empty()) sections.push_back({6, com_libraries.at, com_libraries.size, 2});
-    if (!progids.empty()) sections.push_back({7, ids, total - ids, 1});
+    if (!progids.empty()) sections.push_back({7, ids, ids_end - ids, 1});
     sections.push_back({10, set, set_end - set, 1});
     sections.push_back({11, compat, compat_end - compat, 0});
+    if (!runtime.empty()) sections.push_back({12, rt, total - rt, 1});
     std::memcpy(&o.b[entries], sections.data(), sections.size() * 16);
     o.put(toc, {0x10, static_cast<u32>(sections.size()), entries, 2});
     o.put(head, {0x78746341, 0x20, 1, total, toc, 0, roster, 0});

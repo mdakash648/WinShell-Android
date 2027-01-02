@@ -20,11 +20,13 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * Files on both sides. Other apps get single files of the Windows drives as content:// addresses, each only by a
- * grant that goes with an intent; what they give to Windows is found on drive D:, or copied to the Downloads folder.
+ * grant that goes with an intent; what they give to Windows is found on drive D: or that of a card, or copied to the Downloads folder.
  */
 public final class WindowsFiles extends ContentProvider {
 
@@ -34,6 +36,19 @@ public final class WindowsFiles extends ContentProvider {
 
     private static File root(Context ctx) {
         return new File(ctx.getFilesDir(), "rootfs");
+    }
+
+    /** The folder of each drive, by its letter in an address. */
+    private static Map<String, File> folders(Context ctx) {
+        Map<String, File> all = new LinkedHashMap<>();
+        all.put("c", root(ctx));
+        all.put("d", storage());
+        for (Cards.Card c : Cards.all(ctx)) all.put(String.valueOf(c.letter).toLowerCase(Locale.ROOT), c.folder);
+        for (StorageBridge.Volume v : StorageBridge.activeVolumes(ctx)) {
+            String key = String.valueOf(Character.toLowerCase(v.letter));
+            if (!all.containsKey(key)) all.put(key, new File(v.path));
+        }
+        return all;
     }
 
     // ---- from Windows ----
@@ -59,15 +74,10 @@ public final class WindowsFiles extends ContentProvider {
     }
 
     private static Uri address(Context ctx, File f) throws IOException {
-        for (String drive : new String[] {"c", "d"}) {
-            String base = (drive.equals("c") ? root(ctx) : storage()).getCanonicalPath() + "/";
+        for (Map.Entry<String, File> drive : folders(ctx).entrySet()) {
+            String base = drive.getValue().getCanonicalPath() + "/";
             if (!f.getPath().startsWith(base)) continue;
-            return buildFileUri(ctx, drive, f.getPath().substring(base.length()));
-        }
-        for (StorageBridge.Volume v : StorageBridge.activeVolumes(ctx)) {
-            String base = new File(v.path).getCanonicalPath() + "/";
-            if (!f.getPath().startsWith(base)) continue;
-            return buildFileUri(ctx, String.valueOf(Character.toLowerCase(v.letter)), f.getPath().substring(base.length()));
+            return buildFileUri(ctx, drive.getKey(), f.getPath().substring(base.length()));
         }
         throw new IOException(ctx.getString(R.string.file_elsewhere, f));
     }
@@ -84,12 +94,14 @@ public final class WindowsFiles extends ContentProvider {
         Context ctx = getContext();
         if (path == null || ctx == null || path.length() < 4) throw new FileNotFoundException(String.valueOf(uri));
         if (path.matches("/clip/clip-?[0-9]+\\.png")) return new File(ctx.getCacheDir(), path.substring(6));
-        File base = path.startsWith("/c/") ? root(ctx)
-                : path.startsWith("/d/") ? storage()
-                : path.length() > 3 && path.charAt(0) == '/' && path.charAt(2) == '/'
-                        && path.charAt(1) >= 'e' && path.charAt(1) <= 'x'
-                        ? StorageBridge.directoryFor(ctx, Character.toUpperCase(path.charAt(1)))
-                        : null;
+        File base = null;
+        if (path.charAt(2) == '/') {
+            String key = path.substring(1, 2).toLowerCase(Locale.ROOT);
+            base = folders(ctx).get(key);
+            if (base == null && key.charAt(0) >= 'e' && key.charAt(0) <= 'x') {
+                base = StorageBridge.directoryFor(ctx, Character.toUpperCase(key.charAt(0)));
+            }
+        }
         if (base == null) throw new FileNotFoundException(path);
         try {
             File f = new File(base, path.substring(3)).getCanonicalFile();
@@ -114,7 +126,7 @@ public final class WindowsFiles extends ContentProvider {
 
     @Override
     public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
-        if (uri.getPath() != null && !uri.getPath().matches("/[c-x]/.*") && !"r".equals(mode))
+        if (uri.getPath() != null && !uri.getPath().matches("/[a-z]/.*") && !"r".equals(mode))
             throw new FileNotFoundException("Read only");
         return ParcelFileDescriptor.open(file(uri), ParcelFileDescriptor.parseMode(mode));
     }
@@ -175,11 +187,11 @@ public final class WindowsFiles extends ContentProvider {
     }
 
     /**
-     * The Windows path of a file another app gave: its own on drive D: if Windows has that, else that of a copy.
+     * The Windows path of a file another app gave: its own if it is on one of these drives, else that of a copy.
      */
-    static String bring(Context ctx, Uri uri, boolean driveD) throws IOException {
-        File there = driveD ? path(ctx, uri) : null;
-        if (there != null) return "D:\\" + there.getPath().substring(storage().getCanonicalPath().length() + 1).replace('/', '\\');
+    static String bring(Context ctx, Uri uri, Map<String, File> drives) throws IOException {
+        String there = drives.isEmpty() ? null : path(ctx, uri, drives);
+        if (there != null) return there;
         File dir = new File(root(ctx), "Users/user/Downloads");
         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("mkdir " + dir);
         File to = WindowsDocuments.free(dir, nameOf(ctx, uri), null);
@@ -192,8 +204,8 @@ public final class WindowsFiles extends ContentProvider {
         return "C:\\Users\\user\\Downloads\\" + to.getName();
     }
 
-    /** Where a file is on the shared storage, if it is there and may be read. */
-    private static File path(Context ctx, Uri uri) {
+    /** The Windows path of a file that is on one of these drives and may be read, else null. */
+    private static String path(Context ctx, Uri uri, Map<String, File> drives) {
         String path = null;
         try {
             if (ContentResolver.SCHEME_FILE.equals(uri.getScheme())) {
@@ -202,6 +214,7 @@ public final class WindowsFiles extends ContentProvider {
                     && DocumentsContract.isDocumentUri(ctx, uri)) {
                 String id = DocumentsContract.getDocumentId(uri);
                 if (id.startsWith("primary:")) path = storage() + "/" + id.substring(8);
+                else for (Cards.Card c : Cards.all(ctx)) if (id.startsWith(c.id + ":")) path = c.folder + "/" + id.substring(c.id.length() + 1);
             } else {
                 try (Cursor c = ctx.getContentResolver().query(uri, new String[] {MediaStore.MediaColumns.DATA}, null, null, null)) {
                     if (c != null && c.moveToFirst()) path = c.getString(0);
@@ -209,7 +222,12 @@ public final class WindowsFiles extends ContentProvider {
             }
             if (path == null) return null;
             File f = new File(path).getCanonicalFile();
-            return f.getPath().startsWith(storage().getCanonicalPath() + "/") && f.isFile() && f.canRead() ? f : null;
+            if (!f.isFile() || !f.canRead()) return null;
+            for (Map.Entry<String, File> drive : drives.entrySet()) {
+                String base = drive.getValue().getCanonicalPath() + "/";
+                if (f.getPath().startsWith(base)) return drive.getKey() + ":\\" + f.getPath().substring(base.length()).replace('/', '\\');
+            }
+            return null;
         } catch (IOException | RuntimeException e) {
             return null;
         }

@@ -18,6 +18,36 @@ the desktop and in Start. It is the newest version: Google has it always at the 
 [Scoop](https://scoop.sh), a package manager for Windows, have the address of the maker's file for ARM64 and its SHA-256. Without them the app
 takes the version it knows. Nothing installed this way updates itself: install it again for a newer one.
 
+From 0.6.6 on the list also has **Word, Excel and PowerPoint on the web**. Edge, or else Chrome, shows each in a window of its own. A free
+Microsoft account is enough to edit, and the documents are kept in OneDrive.
+
+Also from 0.6.6 on: the programs of [ArtCraft](https://getartcraft.com/), which are open source (MIT or Apache-2.0) and made for ARM64. Each is its
+maker's portable zip, with the version named below, goes to `C:\Program Files\ArtCraft`, and keeps its settings beside itself.
+
+| Program | Version | What it does |
+| --- | --- | --- |
+| PhotoCraft | 0.25.0 | edits pictures |
+| VectorCraft | 0.27.0 | draws with shapes and lines |
+| LightCraft | 0.24.0 | sorts and develops photos |
+| FilmCraft | 0.21.1 | edits videos |
+| EffectCraft | 0.27.0 | motion graphics and effects |
+| AniCraft | 0.4.0 | 2D animation |
+| SoundCraft | 0.21.0 | records and mixes sound |
+| DesignCraft | 0.23.0 | lays out pages |
+| FigCraft | 0.21.0 | designs interfaces |
+| TextureCraft | 0.7.4 | paints 3D objects |
+| MaterialCraft | 0.5.0 | makes materials for 3D |
+| CADCraft | 0.22.1 | technical drawings |
+| StencilCraft | 0.1.1 | prepares shapes for cutting |
+| WordCraft | 0.22.0 | documents |
+| GridCraft | 0.20.0 | spreadsheets |
+| DeckCraft | 0.21.0 | presentations |
+| PdfCraft | 0.23.2 | reads and edits PDF files |
+| Craft Anything | 0.8.0 | shows how software works |
+
+All of them open and draw their windows on a Pixel 10 Pro and a Pixel 6, with Vulkan where they use the GPU. More than that **was not tried**. TextureCraft
+needs 0.6.6 on both phones; on the Pixel 6, FilmCraft and EffectCraft do too.
+
 ## With windows
 
 | Program | Version | What to get |
@@ -53,7 +83,7 @@ takes the version it knows. Nothing installed this way updates itself: install i
 | [DOSBox-X](https://dosbox-x.com/) | 2026.12.01 | the ARM64 zip. It asks for a folder first |
 | [Godot](https://godotengine.org/) | 4.8 | the ARM64 zip. Its project manager was tried |
 | [Blender](https://www.blender.org/) | 4.5.18 LTS | the ARM64 zip, from 0.6.0 on. Its scene can be seen and turned on the GPU, in the solid view and on a Pixel 10 Pro in the material preview. Rendering a picture was **not tried** |
-| [OBS Studio](https://obsproject.com/) | 33.1.0 | the ARM64 zip, from 0.6.0 on. Its window opens. Recording was **not tried** |
+| [OBS Studio](https://obsproject.com/) | 33.1.0 | the ARM64 zip, from 0.6.0 on. From 0.6.6 on it records the screen with *Display Capture*, with the mouse and with sound: 30 pictures a second in 1280x720, tried on a Pixel 10 Pro. Streaming was **not tried** |
 | [PPSSPP](https://www.ppsspp.org/) | 2.0.2 | the ARM64 zip, from 0.6.0 on. Its menu opens. No game was tried |
 | [Audacity](https://www.audacityteam.org/) | 4.0.2 | the ARM64 7z. Its window opens |
 | [Zen](https://zen-browser.app/) | 1.28b | the ARM64 installer, as for Firefox: see [below](#installers) |
@@ -67,6 +97,13 @@ takes the version it knows. Nothing installed this way updates itself: install i
 Windows' licence service does not run in PocketNT. So Office installs, but documents open only in Microsoft's
 [viewer mode](https://learn.microsoft.com/en-us/microsoft-365-apps/licensing-activation/overview-viewer-mode), to read and print. Only
 Microsoft 365 Apps for enterprise has that mode, not Office Home, Family or 2024; the file below installs it. It needs about 10 GB of free space.
+
+Since 0.6.5 the sign-in to a Microsoft account works in Word, but it does not unlock editing with a personal or family subscription (tried on 2027-01-01):
+Microsoft 365 Apps for enterprise answers that the subscription is not for it, and the setup of Microsoft 365 for the home stops near its end with the
+error 30015-11, as it needs the licence service. Its Word can be opened after that, but not used: with *shared computer activation* it says "The products we found in your
+account cannot be used to activate Office in shared computer scenarios", and without it "Unlicensed Product" and an error that it offers to repair. So this is not about the account or
+about how many computers the subscription allows. A subscription of a company or school that includes *shared computer activation* was not tried.
+To edit with a personal subscription, use [Word, Excel and PowerPoint on the web](https://www.microsoft365.com/) in Edge or Chrome.
 
 1. Get Microsoft's [Office Deployment Tool](https://www.microsoft.com/en-us/download/details.aspx?id=49117) and unpack it into a folder, such as `C:\Office`.
 2. Save this there as `office.xml`:
@@ -99,7 +136,7 @@ Microsoft 365 Apps for enterprise has that mode, not Office Home, Family or 2024
    reg add HKLM\SOFTWARE\Policies\Microsoft\Office\16.0\Common\Licensing /v ViewerMode /t REG_DWORD /d 1 /f
    ```
 
-Who has an account leaves out the second line. Word then asks to sign in; what comes after that is **not tried**.
+Who has a subscription of a company or school that includes shared computer activation leaves out the second line, and Word asks to sign in. That is **not tried**.
 
 ## For the console
 
@@ -146,6 +183,8 @@ version where there is one: it starts faster and needs less memory.
 | [ScummVM](https://www.scummvm.org/) 2026.4.0 | the x64 zip | its window opens |
 | [Snes9x](https://www.snes9x.com/) 1.63 | the x64 zip | its window opens. **No sound**: it wants XAudio2 |
 | [Daggerfall Unity](https://www.dfworkshop.net/) | the x64 zip | reaches its menu, drawn by the GPU |
+| [RelaySunder](https://github.com/everettjf/relaysunder) 0.1.0 | the x64 zip | a skirmish was played: building, and choosing units; about 18 pictures a second on a Pixel 10 Pro. It uses about 3.5 GB of the GPU's memory on a Pixel 6, so close other large programs on a phone with 8 GB |
+| [RERA21](https://github.com/ra2web/RERA21) 0.0.5 | the x64 zip | needs Microsoft's [Visual C++ runtime](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) for x64. Its setup works, drawn by the GPU. A battle needs the files of your own Red Alert 2, which we do not have: **not tried** |
 | [MoreLogin](https://www.morelogin.com/) 2.77.0 | its installer, with 7-Zip | its window opens. We did not log in, so what comes after is **not tried** |
 | [Steam](https://store.steampowered.com/about/) | its installer | installs, updates itself and shows its sign-in. We did not sign in, so games are **not tried** |
 | [Discord](https://discord.com/) 1.0.9275 | its installer | installs and shows its sign-in, since 0.2.10. We did not sign in. The ARM64 one is the better choice |
@@ -155,7 +194,8 @@ version where there is one: it starts faster and needs less memory.
 | [MetaTrader 5](https://www.metatrader5.com/) | its installer | installs; charts and lists, with scroll bars since 0.2.11. We did not sign in; a user did, and orders on a demo account work ([#1033](https://github.com/everettjf/PocketNT/issues/1033)) |
 | [PotPlayer](https://potplayer.daum.net/) | the 64-bit installer | plays video in the right colours, since 0.2.11 |
 | [ShareX](https://getsharex.com/) 22.5.0 | the portable x64 zip | captures a region of the screen, since 0.2.11 |
-| [WinRust](https://github.com/HuhDept/WinRust) 0.9.0 | its installer | a desktop of its own: taskbar, Start and file manager work. Its file search **does not get installed**: it needs the Task Scheduler |
+| Tinycorder 1.5.1 | the portable x64 zip | records the screen into an MP4 file, from 0.6.5 on. Of 30 pictures a second about half were left out |
+| [WinRust](https://github.com/HuhDept/WinRust) 0.9.1 | its installer | a desktop of its own: taskbar, Start and file manager work. Its file search **does not get installed**: it needs the Task Scheduler |
 
 ## For x86 (32-bit)
 
@@ -186,6 +226,7 @@ We have not tried these ourselves: people who use PocketNT told us of them, on G
 | [PPSSPP](https://www.ppsspp.org/) | ARM64 | plays with Direct3D 11 at several times the speed of the console, on an Adreno 610 ([#91](https://github.com/everettjf/PocketNT/issues/91)). Vulkan **does not work**; OpenGL was not tried again since 0.3.0 |
 | [CPU-Z](https://www.cpuid.com/softwares/cpu-z.html) | ARM64 | opens and runs its benchmark, **but opens slowly** ([#49](https://github.com/everettjf/PocketNT/issues/49)) |
 | [Telegram Desktop](https://desktop.telegram.org/) | ARM64, x64, x86 | installs and starts, up to the login, by the author of the fix ([#306](https://github.com/everettjf/PocketNT/pull/306)) |
+| [Rigs of Rods](https://rigs-of-rods.itch.io/rigs-of-rods) | x64 | runs on a Galaxy A16 (Mali-G57) with 0.6.5, after Microsoft's [Visual C++ runtime](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) for x64 is installed |
 | [AB Download Manager](https://abdownloadmanager.com/) | not said | downloads files |
 
 More programs and games are next. [Tell us](https://github.com/everettjf/PocketNT/issues/new/choose) of those you tried.
@@ -211,7 +252,7 @@ Inno Setup, such as Telegram's, and says so.
 A program for .NET that does not bring it asks for it. Microsoft's installers are x86 programs, the zip files are not: get the
 *Binaries* for *Arm64* of the .NET Desktop Runtime **and** of the .NET Runtime from
 [Microsoft](https://dotnet.microsoft.com/download/dotnet), and unpack both into `C:\Program Files\dotnet`. .NET Framework 4.8 comes with
-Windows.
+Windows; 3.5, with 2.0 and 3.0, is added on a computer with Linux by [`dotnet35.sh`](linux.md#net-framework-35).
 
 A program that brings Harmony 2.4.2 (`0Harmony.dll`) ends at its start with *The runtime's Abi field is not set*: that version does not know the .NET Framework of ARM64,
 so the same can happen on any Windows PC with ARM. Harmony 2.4.3 does. A user got iikoOffice to its sign-in with a **copy** of its folder in which only this file was
