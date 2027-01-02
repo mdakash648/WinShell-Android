@@ -592,9 +592,12 @@ NTSYS(NtQueryInformationThread) {
 
 void impersonate_as(Thread& th, std::shared_ptr<Object> token) {
     // Some look at TEB.IsImpersonating instead of asking for the token.
-    if (std::lock_guard lk(wait_mutex()); th.teb && AddressSpace::get().readable(th.teb, 0x17A0)) {
-        *gp<u32>(th.teb + 0x179C) = token != nullptr;
-        if (g_wow) *gp<u32>(th.teb + kWowTeb + 0xF9C) = token != nullptr;
+    // A remote thread's TEB address lives in that child's address space and often equals the caller's own TEB.
+    if (!th.remote) {
+        if (std::lock_guard lk(wait_mutex()); th.teb && AddressSpace::get().readable(th.teb, 0x17A0)) {
+            *gp<u32>(th.teb + 0x179C) = token != nullptr;
+            if (g_wow) *gp<u32>(th.teb + kWowTeb + 0xF9C) = token != nullptr;
+        }
     }
     th.token = std::move(token);
 }
