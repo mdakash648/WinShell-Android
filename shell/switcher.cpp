@@ -770,7 +770,7 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == VK_TAB && n) {
                 const bool back = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
                 g_selected = (g_selected + (back ? n - 1 : 1)) % n;
-                draw();
+                draw_windows();
                 return 0;
             }
             if (wp == VK_UP) by = -g_columns;

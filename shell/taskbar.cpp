@@ -1068,7 +1068,6 @@ void bring(HWND w) {
     g_active = w;
     for (Button &b : g_buttons)
         if (b.window == w) b.alert = false;
-    rebuild_items();
     changed();
 }
 
