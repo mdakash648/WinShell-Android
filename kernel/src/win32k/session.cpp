@@ -65,6 +65,8 @@ void punch_range(u64 b, u64 total, u64& a, u64& e) {
     e = align_down(b + total, kPage);
 }
 
+static bool g_session_mapped = false;
+
 Root* root() { return reinterpret_cast<Root*>(g_session_base); }
 
 long futex(std::atomic<u32>* w, int op, u32 val, const timespec* ts = nullptr) {
@@ -346,7 +348,7 @@ bool shm_untouched(const void* at, u64 size) {
 
 u64& session_slot(int i) { return root()->slots[i]; }
 
-bool session_has(Slot i) { return root()->slots[i] != 0; }
+bool session_has(Slot i) { return g_session_mapped && root()->slots[i] != 0; }
 
 bool process_alive(u32 pid) {
     pid_t p = static_cast<pid_t>(pid / 8);
@@ -394,7 +396,9 @@ static void launch(pid_t host, int liveness_write) {
 constexpr u64 kPlaces[] = {0xC0000000, 0xD0000000, 0xB0000000, 0xA0000000, 0x90000000, 0x80000000, 0x1E00000000};
 
 static bool try_map_session() {
-    return map_at(g_session_base, kSessionSize, PROT_READ | PROT_WRITE, MAP_SHARED, kSessionFd) != MAP_FAILED;
+    if (map_at(g_session_base, kSessionSize, PROT_READ | PROT_WRITE, MAP_SHARED, kSessionFd) == MAP_FAILED) return false;
+    g_session_mapped = true;
+    return true;
 }
 
 // What is in the way, or nobody can tell from a log.
